@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import local_config
 import connections
 import sync_runner
+import odbc_setup
 from target_config import TARGET, has_password
 
 
@@ -54,6 +55,17 @@ class App(tk.Tk):
 
         ttk.Button(config_frame, text="Save", command=self._save_config).grid(row=3, column=0, columnspan=2, pady=(6, 0))
 
+        ttk.Separator(config_frame, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=8)
+
+        ttk.Label(config_frame, text="FileMaker file (Database):").grid(row=5, column=0, sticky="w")
+        self.database_var = tk.StringVar()
+        ttk.Entry(config_frame, textvariable=self.database_var, width=30).grid(row=5, column=1, sticky="w")
+
+        ttk.Button(config_frame, text="Create / Update ODBC DSN", command=self._setup_odbc).grid(
+            row=6, column=0, columnspan=2, pady=(6, 0))
+        self.odbc_status = ttk.Label(config_frame, text="Checking…")
+        self.odbc_status.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
         test_frame = ttk.LabelFrame(self, text="Connections", padding=8)
         test_frame.pack(fill="x", **pad)
 
@@ -88,6 +100,25 @@ class App(tk.Tk):
         self.dsn_var.set(cfg["fmp_dsn"])
         self.user_var.set(cfg["fmp_user"])
         self.pwd_var.set(cfg["fmp_pwd"])
+        self.database_var.set(cfg["fmp_database"])
+        self._refresh_odbc_status()
+
+    def _refresh_odbc_status(self):
+        dsn = self.dsn_var.get().strip()
+        try:
+            existing = odbc_setup.get_dsn_config(dsn)
+        except Exception as e:
+            self.odbc_status.configure(text=f"Could not check ODBC registry: {e}", foreground="#b91c1c")
+            return
+        if existing is None:
+            self.odbc_status.configure(
+                text=f'No DSN named "{dsn}" found — click "Create / Update ODBC DSN" to set it up.',
+                foreground="#b45309")
+        else:
+            self.odbc_status.configure(
+                text=f'DSN "{dsn}" exists → Database={existing.get("Database", "?")}, '
+                     f'Server={existing.get("Server", "?")}',
+                foreground="#15803d")
 
     # ------------------------------------------------------------- helpers
     def _log(self, line: str):
@@ -106,8 +137,24 @@ class App(tk.Tk):
 
     # -------------------------------------------------------------- config
     def _save_config(self):
-        local_config.save(self.dsn_var.get().strip(), self.user_var.get().strip(), self.pwd_var.get())
+        local_config.save(self.dsn_var.get().strip(), self.user_var.get().strip(),
+                           self.pwd_var.get(), self.database_var.get().strip())
         messagebox.showinfo("Saved", "FileMaker connection details saved.")
+
+    def _setup_odbc(self):
+        dsn = self.dsn_var.get().strip()
+        database = self.database_var.get().strip()
+        if not dsn or not database:
+            messagebox.showwarning("Missing details", "Enter both a DSN name and the FileMaker file name first.")
+            return
+
+        ok, msg = odbc_setup.create_or_update_dsn(dsn, database)
+        if ok:
+            local_config.save(dsn, self.user_var.get().strip(), self.pwd_var.get(), database)
+            messagebox.showinfo("ODBC DSN ready", msg)
+        else:
+            messagebox.showerror("ODBC DSN setup failed", msg)
+        self._refresh_odbc_status()
 
     # ---------------------------------------------------------- connections
     def _test_fmp(self):

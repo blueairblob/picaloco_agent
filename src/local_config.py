@@ -32,6 +32,7 @@ DEFAULTS = {
     "fmp_dsn": "rat",
     "fmp_user": "train",
     "fmp_pwd": "",
+    "fmp_database": "RATcatalogue",  # the FileMaker file name -- ODBC DSN's "Database" setting
 }
 
 
@@ -48,8 +49,8 @@ def load() -> dict:
     return merged
 
 
-def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str) -> None:
-    data = {"fmp_dsn": fmp_dsn, "fmp_user": fmp_user, "fmp_pwd": fmp_pwd}
+def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str, fmp_database: str = "") -> None:
+    data = {"fmp_dsn": fmp_dsn, "fmp_user": fmp_user, "fmp_pwd": fmp_pwd, "fmp_database": fmp_database}
     config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
