@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+src/_secret.py
+local_data/
+vendor/config.toml
+logs/
+vendor/logs/
+build/
+dist/
+*.spec
