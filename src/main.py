@@ -512,18 +512,26 @@ class App(tk.Tk):
             return "Finished"
         repaired = summary.get("repaired", 0)
         repaired_note = f", {repaired} repaired (missing from target)" if repaired else ""
+        # Checked every run now, independent of the catalog delta -- a record
+        # can be stable in rat.catalog while its photo has never uploaded
+        # (e.g. a permanently-quarantined InvalidKey image_no), and this is
+        # the only place left that would still notice and report it.
+        missing_images = summary.get("missing_images", 0)
+        images_note = f", {missing_images} image(s) missing from Storage" if missing_images else ""
         if summary.get("dry_run"):
             delta = summary.get("delta", 0)
-            return (f"Check complete — {delta} row(s) would sync{repaired_note}"
-                    if delta else "Check complete — up to date, nothing to sync")
+            if not delta and not missing_images:
+                return "Check complete — up to date, nothing to sync"
+            return f"Check complete — {delta} row(s) would sync{repaired_note}{images_note}"
         verified = summary.get("verified")
         if verified is not None:
             real_changes = summary.get("real_changes", 0)
             rejected = summary.get("rejected", 0)
             rejected_note = (f" — {rejected} rejected, see the rejects report in the export folder"
                               if rejected else "")
-            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note}){rejected_note}"
-                    if verified or rejected else "Finished — up to date, nothing to sync")
+            if not verified and not rejected and not missing_images:
+                return "Finished — up to date, nothing to sync"
+            return f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note}){images_note}{rejected_note}"
         return "Finished"
 
     @staticmethod
