@@ -498,14 +498,16 @@ class App(tk.Tk):
                 continue
         if not summary:
             return "Finished"
+        repaired = summary.get("repaired", 0)
+        repaired_note = f", {repaired} repaired (missing from target)" if repaired else ""
         if summary.get("dry_run"):
             delta = summary.get("delta", 0)
-            return (f"Check complete — {delta} row(s) would sync"
+            return (f"Check complete — {delta} row(s) would sync{repaired_note}"
                     if delta else "Check complete — up to date, nothing to sync")
         verified = summary.get("verified")
         if verified is not None:
             real_changes = summary.get("real_changes", 0)
-            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s))"
+            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note})"
                     if verified else "Finished — up to date, nothing to sync")
         return "Finished"
 
