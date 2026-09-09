@@ -12,6 +12,7 @@ status glyph, same idea as filemaker_sync's own tkinter GUI's tabbed layout.
 """
 from __future__ import annotations
 import json
+import os
 import re
 import sys
 import threading
@@ -60,10 +61,21 @@ class App(tk.Tk):
         self.config(menu=menubar)
         tools_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Tools", menu=tools_menu)
+        tools_menu.add_command(label="Open Export Folder", command=self._open_export_folder)
         tools_menu.add_command(label="Clear Local Image Cache...", command=self._clear_image_cache)
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Help", menu=help_menu)
         help_menu.add_command(label="About", command=self._show_about)
+
+    def _open_export_folder(self):
+        # Where the image cache AND any quarantine_report_*.xlsx land --
+        # same folder sync_runner.py already writes both to.
+        folder = local_config.config_dir() / "export"
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(folder)  # Windows-only, same as this whole app
+        except Exception as e:
+            messagebox.showerror("Open Export Folder", f"Couldn't open {folder}: {e}")
 
     def _clear_image_cache(self):
         count, total_bytes = sync_runner.image_cache_stats()
@@ -507,8 +519,11 @@ class App(tk.Tk):
         verified = summary.get("verified")
         if verified is not None:
             real_changes = summary.get("real_changes", 0)
-            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note})"
-                    if verified else "Finished — up to date, nothing to sync")
+            rejected = summary.get("rejected", 0)
+            rejected_note = (f" — {rejected} rejected, see quarantine report in the export folder"
+                              if rejected else "")
+            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note}){rejected_note}"
+                    if verified or rejected else "Finished — up to date, nothing to sync")
         return "Finished"
 
     @staticmethod

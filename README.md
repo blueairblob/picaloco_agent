@@ -84,8 +84,8 @@ is a separate, much bigger piece of work; this is not that.
   no DDL) everywhere else, including the new `rat.sync_status` table.
 - `build/runtime/` — a real, separate, portable Python (the official
   "embeddable package" from python.org) with `pyodbc`/`psycopg2-binary`/
-  `pandas`/`sqlalchemy`/`tomli`/`python-dotenv`/`requests`/`tqdm`/`pillow`
-  installed into its own isolated `Lib/site-packages` (verified with
+  `pandas`/`sqlalchemy`/`tomli`/`python-dotenv`/`requests`/`tqdm`/`pillow`/
+  `openpyxl` installed into its own isolated `Lib/site-packages` (verified with
   `PYTHONNOUSERSITE=1` — pip will otherwise silently "already satisfy" from
   the build machine's own per-user site-packages, defeating the entire point
   of a portable runtime). This is what the vendored scripts actually run

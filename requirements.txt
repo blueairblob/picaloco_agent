@@ -8,3 +8,4 @@ pyinstaller
 requests
 tqdm
 pillow
+openpyxl

@@ -10,7 +10,7 @@ src/sync_runner.py's module docstring for the full explanation):
    inside the vendored scripts, which never run inside this frozen exe at all.
 2. build/runtime/ -- a real, separate, portable Python (the official
    "embeddable package"), with pyodbc/psycopg2-binary/pandas/sqlalchemy/
-   python-dotenv installed into its OWN Lib/site-packages (confirmed via
+   python-dotenv/openpyxl installed into its OWN Lib/site-packages (confirmed via
    PYTHONNOUSERSITE=1 -- pip will silently "already satisfy" from the
    machine's normal per-user site-packages otherwise, which defeats the
    entire point of a portable runtime). vendor/scripts/*.py are run through
