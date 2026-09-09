@@ -27,13 +27,17 @@ scripts, unmodified, behind a small window with seven actions:
    proportional, bounded by the delta, not the whole catalog). Best-effort —
    a flaky image upload logs a warning but doesn't fail the sync, since the
    catalog data is already committed by then.
-7. **Upload Images** — a separate, full-catalog backfill/disaster-recovery
-   pass: pulls FileMaker's container-field photos to local files and uploads
-   whatever's missing to `oci`'s Storage. Scans the *entire* archive every
-   run (a real, confirmed limitation of the vendored `filemaker_extract.py`'s
-   full, unscoped query), so this can take hours — not needed for routine
-   syncing any more now that action 6 handles each sync's own images, only
-   for backfilling images that predate that change or disaster recovery.
+7. **Upload Images** — a backfill/disaster-recovery pass, gap-scoped rather
+   than a full catalog walk: first checks `rat.catalog` against `oci`
+   Storage's own bucket listing (a Postgres query + a Storage list call, no
+   FileMaker involved) to find exactly which `image_no`s are missing, then
+   pulls and uploads only those from FileMaker. On a healthy system that's
+   just the handful of permanently-quarantined `InvalidKey` rows (see
+   `upload_images_oci.py`'s `InvalidKeyError`), so this is now usually fast
+   — only slow when there's a real backlog (first run, after a large gap,
+   or after clearing the local cache). Not needed for routine syncing any
+   more now that action 6 handles each sync's own images; this is for
+   catching up anything that fell outside that path, or disaster recovery.
 
 ## Why this exists
 
@@ -121,14 +125,15 @@ changes.
 
 Outstanding:
 
-1. **Upload Images not yet live-tested end-to-end** — the scoping test that
-   would have made a quick test possible doesn't work (see its docstring in
-   `sync_runner.py`); a real run is a multi-hour, full-catalog operation the
-   user has explicitly accepted the cost of, not yet actually run to
-   completion.
+1. **Upload Images live-tested end-to-end (2026-09-09)** and now gap-scoped
+   (see action 7 above) rather than the original full-catalog walk — the
+   live run correctly found and reported the 46 permanently-quarantined
+   `InvalidKey` image_nos (see `upload_images_oci.py`'s `InvalidKeyError`)
+   as the only gap, finishing cleanly (exit 0) instead of the old always-red
+   "failed" result.
 2. **Not yet repackaged** since the GUI redesign (tabs, ODBC setup, progress
-   indicator, Upload Images) and the `upload_images_oci.py` vendoring —
-   `dist/PicalocoAgent/` reflects an earlier version.
+   indicator, Upload Images) and everything vendored since — `dist/
+   PicalocoAgent/` reflects an earlier version.
 3. **Inno Setup installer not yet built** — Inno Setup itself is installed
    on the dev machine (`winget install JRSoftware.InnoSetup`), but no
    `.iss` script has been written yet; `build_exe.py` currently stops at the
@@ -136,4 +141,3 @@ Outstanding:
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.
-5. Not committed to git since the Upload Images / GUI redesign work.

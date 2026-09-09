@@ -260,11 +260,11 @@ class App(tk.Tk):
         self.upload_btn = ttk.Button(btn_row, text="Upload Images", width=18,
                                       command=self._run_upload_images)
         self.upload_btn.grid(row=0, column=2, padx=8)
-        Tooltip(self.upload_btn, "Pulls missing photos from FileMaker Pro and uploads them "
-                                  "to storage. Run Sync first so the catalog itself is up to "
-                                  "date.\n\n⚠ This scans the WHOLE archive every time, not just "
-                                  "new records -- it can take a long time (hours). Safe to "
-                                  "leave running; already-uploaded photos are skipped.")
+        Tooltip(self.upload_btn, "Checks what's actually missing from storage (a quick database "
+                                  "check, not a full FileMaker scan), then pulls and uploads only "
+                                  "those photos. Run Sync first so the catalog itself is up to "
+                                  "date.\n\nUsually fast -- only slow the first time, or after a "
+                                  "large backlog builds up.")
         self._action_buttons = (self.check_btn, self.sync_btn, self.upload_btn)
 
         self.action_status = ttk.Label(actions, text="Idle", foreground=GREY)
@@ -426,10 +426,11 @@ class App(tk.Tk):
                 "This build has no Storage service key baked in — contact support.")
             return
         if not messagebox.askyesno(
-            "This can take a long time",
-            "Upload Images scans the WHOLE archive every time, not just new records -- "
-            "this can take hours. Already-uploaded photos are skipped, so it's safe to "
-            "leave running or click again later.\n\nStart now?",
+            "Upload Images",
+            "Checks what's actually missing from storage first (a quick database check), "
+            "then pulls and uploads only those. Usually fast -- only slow if there's a "
+            "real backlog (e.g. the very first run, or after clearing the local cache).\n\n"
+            "Start now?",
         ):
             return
         debug = self.debug_var.get()
@@ -510,8 +511,15 @@ class App(tk.Tk):
 
     @staticmethod
     def _summarize_upload_result(lines: list[str]) -> str:
-        # upload_images_oci.py's own final line, e.g.
-        # "Done. uploaded=3 skipped(existing)=140 known_invalid_key=46 failed=0"
+        # sync_runner.run_upload_images() logs this directly and returns early
+        # (exit 0) when step 1's Postgres/Storage diff finds nothing missing --
+        # the common case, and now the fast path instead of a multi-hour no-op.
+        for line in reversed(lines):
+            if "Nothing missing from oci Storage" in line:
+                return "Finished — up to date, nothing to upload"
+
+        # Otherwise, upload_images_oci.py's own final line from step 3, e.g.
+        # "Done. uploaded=3 skipped(existing)=0 known_invalid_key=46 failed=0"
         # known_invalid_key is a known, permanent data-quality issue (a handful of
         # image_nos with a character Supabase Storage rejects, see
         # filemaker_sync/devlog/worksheet.md Session 16) -- it always reproduces

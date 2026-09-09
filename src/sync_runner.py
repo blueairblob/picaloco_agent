@@ -36,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -229,30 +230,33 @@ def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None, deb
 
 
 def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bool = False) -> int:
-    """Two steps, same order filemaker_sync's own disaster-recovery
-    reference documents as proven at full scale (devlog/worksheet.md's
-    "Reference: Disaster Recovery" section):
-      1. filemaker_extract.py --get-images -- pulls FileMaker's container-
-         field images to local .jpg/.webp files, skipping the local file
-         WRITE for ones that already exist.
-      2. upload_images_oci.py -- uploads whatever's locally present but not
-         yet in oci's Storage (diffs a bucket listing against the local
-         file list up front, so this step is cheap to re-run).
+    """GAP-SCOPED, not a full-catalog walk (changed 2026-09-09 -- see git log
+    for the prior full-scan version and why it existed). Three steps:
 
-    Deliberately a FULL-CATALOG pass, not a scoped one -- unlike the regular
-    Sync button (whose run_incremental_sync.py now extracts+uploads images
-    for exactly its own verified delta, using filemaker_extract.py's
-    --image-nos-file, which now DOES scope the images blob query too, not
-    just ratcatalogue's DML), this action deliberately omits
-    --image-nos-file so it can serve as a full backfill/disaster-recovery
-    pass -- every run fetches container-field data for the ENTIRE catalog
-    over ODBC, only the local file write is skip-if-exists. This can take
-    hours. The GUI warns and asks for confirmation before starting.
+      1. upload_images_oci.py --list-missing -- a Postgres query against
+         rat.catalog plus a Storage bucket listing, diffed to find exactly
+         which image_nos don't have an object in oci's Storage yet. No
+         FileMaker/ODBC involved at all. On a healthy system this is just
+         the permanently-quarantined InvalidKey rows (see that script's
+         InvalidKeyError), not the whole archive.
+      2. filemaker_extract.py --get-images --image-nos-file <missing> --
+         pulls container-field photos for ONLY that missing set. This is
+         what makes step 1 worth doing: --image-nos-file now scopes the
+         images blob query too (not just ratcatalogue's DML), so this is
+         fast instead of walking all 141k+ rows over ODBC every run.
+      3. upload_images_oci.py --image-nos <missing> --force -- upload
+         exactly that set. --force skips re-listing the bucket (we already
+         know from step 1 these are missing) and ensures a re-attempt of a
+         known-InvalidKey row still gets attempted (matches step 1's own
+         "ask again every time" transparency, not a proper re-fix).
 
-    debug forwards --debug to the filemaker_extract.py call, raising its log
-    level and un-suppressing its normally-hidden per-image progress bar --
-    at this full-catalog scale (141k+ images) expect that to flood the log;
-    off by default for exactly that reason.
+    Falls back to nothing extracted/uploaded (exit 0, log line only) if
+    step 1 finds nothing missing -- the common case once the archive is
+    fully synced, and now near-instant instead of a multi-hour no-op.
+
+    debug forwards --debug to every subprocess call this makes -- raises
+    log levels and un-suppresses the normally-hidden per-page/per-image/
+    per-upload progress output (see each script's own --debug help).
 
     KNOWN GAP, not fixed here: filemaker_extract.py's --get-images only
     produces the FULL-SIZE "webp" variant (~13KB/file) -- the thumbnail
@@ -266,27 +270,52 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
     guessed at).
     """
     write_config()
+    debug_flag = ["--debug"] if debug else []
 
+    # 1. What's actually missing, before touching FileMaker at all.
+    fd, missing_file = tempfile.mkstemp(suffix=".txt", text=True)
+    os.close(fd)
+    try:
+        list_cmd = [
+            worker_python(), str(SCRIPTS_DIR / "upload_images_oci.py"),
+            "--list-missing", missing_file, "--target-profile", "oci",
+        ] + debug_flag
+        code = _run_worker(list_cmd, on_line)
+        if code != 0:
+            return code
+        missing = [line.strip() for line in
+                   Path(missing_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+    finally:
+        os.unlink(missing_file)
+
+    if not missing:
+        if on_line:
+            on_line("Nothing missing from oci Storage -- up to date, nothing to extract or upload.")
+        return 0
+
+    # 2. Extract just the missing image_nos from FileMaker (scoped, fast).
     # filemaker_extract.py has no --dsn/--user/--pwd CLI overrides at all --
     # FileMaker credentials come purely from config.toml's [database.source]
-    # (which write_config() just wrote with the real password, see its own
-    # docstring for why that fix mattered).
-    cmd = [
-        worker_python(), str(SCRIPTS_DIR / "filemaker_extract.py"),
-        "--get-images", "--target-profile", "oci",
-    ]
-    if debug:
-        cmd.append("--debug")
-    code = _run_worker(cmd, on_line)
-    if code != 0:
-        return code
+    # (which write_config() above just wrote with the real password).
+    fd2, img_file = tempfile.mkstemp(suffix=".txt", text=True)
+    try:
+        with os.fdopen(fd2, "w", encoding="utf-8") as f:
+            f.write("\n".join(missing))
+        cmd = [
+            worker_python(), str(SCRIPTS_DIR / "filemaker_extract.py"),
+            "--get-images", "--image-nos-file", img_file, "--target-profile", "oci",
+        ] + debug_flag
+        code = _run_worker(cmd, on_line)
+        if code != 0:
+            return code
+    finally:
+        os.unlink(img_file)
 
+    # 3. Upload just those.
     export_dir = local_config.config_dir() / "export"
     webp_dir = export_dir / "images" / "webp"
     upload_cmd = [
         worker_python(), str(SCRIPTS_DIR / "upload_images_oci.py"),
-        "--webp-dir", str(webp_dir),
-    ]
-    if debug:
-        upload_cmd.append("--debug")
+        "--webp-dir", str(webp_dir), "--image-nos", ",".join(missing), "--force",
+    ] + debug_flag
     return _run_worker(upload_cmd, on_line)
