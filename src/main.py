@@ -1,13 +1,18 @@
 """
 main.py — picaloco_agent: the minimal downloadable tool.
 
-Five features, nothing else: configure the FileMaker connection, test both
-ends, check what would sync, and sync. No websocket, no remote control, no
-auth -- this is deliberately the smallest useful thing (see
-filemaker_sync/devlog/worksheet.md Session 18 for why this exists and what
-it's a first step toward).
+Five features, nothing else: configure the FileMaker connection, set up the
+ODBC DSN, test both ends, check what would sync, and sync. No websocket, no
+remote control, no auth -- this is deliberately the smallest useful thing
+(see filemaker_sync/devlog/worksheet.md Session 18 for why this exists).
+
+Two tabs: Config (connection setup + both tests) and Action (Check Sync /
+Sync + collapsible output log) -- each tab's own label carries a small
+status glyph, same idea as filemaker_sync's own tkinter GUI's tabbed layout.
 """
 from __future__ import annotations
+import json
+import re
 import sys
 import threading
 import tkinter as tk
@@ -20,105 +25,230 @@ import local_config
 import connections
 import sync_runner
 import odbc_setup
-from target_config import TARGET, has_password
+from local_config import DSN_NAME
+from target_config import TARGET, has_password, has_service_key
+from tooltip import Tooltip
+from version import __version__
+
+OK, WARN, BAD, UNKNOWN = "✓", "⚠", "✗", "?"
+GREEN, AMBER, RED, GREY = "#15803d", "#b45309", "#b91c1c", "#666666"
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Picaloco Agent")
-        self.geometry("640x520")
-        self.minsize(560, 420)
+        self.geometry("580x430")
+        self.minsize(560, 400)
+
+        style = ttk.Style(self)
+        style.configure("TNotebook.Tab", padding=(14, 3))
 
         self._busy = False
+        self._fmp_state = (None, "Not tested")     # (ok: bool|None, detail: str)
+        self._odbc_state = (None, "Not checked")
+        self._target_state = (None, "Not tested")
+
+        self._build_menu()
         self._build_ui()
         self._load_config_into_form()
+        self._refresh_odbc_status()
+
+    # ------------------------------------------------------------ menu bar
+    def _build_menu(self):
+        menubar = tk.Menu(self)
+        self.config(menu=menubar)
+        help_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="About", command=self._show_about)
+
+    def _show_about(self):
+        messagebox.showinfo(
+            "About Picaloco Agent",
+            f"Picaloco Agent\nVersion {__version__}\n\n"
+            "A minimal sync tool for the RAT FileMaker Pro desktop.\n"
+            "Configure, test, check, and sync -- nothing else.",
+        )
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
-        pad = {"padx": 8, "pady": 6}
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=6, pady=6)
 
-        config_frame = ttk.LabelFrame(self, text="FileMaker Connection", padding=8)
-        config_frame.pack(fill="x", **pad)
+        self.config_tab = ttk.Frame(self.notebook, padding=8)
+        self.action_tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(self.config_tab, text="Config")
+        self.notebook.add(self.action_tab, text="Action")
 
-        ttk.Label(config_frame, text="DSN:").grid(row=0, column=0, sticky="w")
-        self.dsn_var = tk.StringVar()
-        ttk.Entry(config_frame, textvariable=self.dsn_var, width=30).grid(row=0, column=1, sticky="w")
+        self._build_config_tab(self.config_tab)
+        self._build_action_tab(self.action_tab)
 
-        ttk.Label(config_frame, text="User:").grid(row=1, column=0, sticky="w")
-        self.user_var = tk.StringVar()
-        ttk.Entry(config_frame, textvariable=self.user_var, width=30).grid(row=1, column=1, sticky="w")
+        self._action_tooltip = None
+        self.notebook.bind("<Motion>", self._on_notebook_motion)
+        self.notebook.bind("<Leave>", lambda e: self._hide_action_tooltip())
 
-        ttk.Label(config_frame, text="Password:").grid(row=2, column=0, sticky="w")
-        self.pwd_var = tk.StringVar()
-        ttk.Entry(config_frame, textvariable=self.pwd_var, width=30, show="*").grid(row=2, column=1, sticky="w")
+        self._refresh_tab_labels()
+        self._update_action_tab_state()
 
-        ttk.Button(config_frame, text="Save", command=self._save_config).grid(row=3, column=0, columnspan=2, pady=(6, 0))
+    def _on_notebook_motion(self, event):
+        try:
+            idx = self.notebook.index(f"@{event.x},{event.y}")
+        except tk.TclError:
+            idx = None
+        action_idx = self.notebook.index(self.action_tab)
+        disabled = str(self.notebook.tab(self.action_tab, "state")) == "disabled"
+        if idx == action_idx and disabled:
+            self._show_action_tooltip(event)
+        else:
+            self._hide_action_tooltip()
 
-        ttk.Separator(config_frame, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=8)
+    def _show_action_tooltip(self, event):
+        if self._action_tooltip:
+            return
+        x = self.notebook.winfo_rootx() + event.x + 12
+        y = self.notebook.winfo_rooty() + event.y + 18
+        tip = tk.Toplevel(self)
+        tip.wm_overrideredirect(True)
+        tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(tip, text="Fix connection problems on the Config tab first.",
+                 background="#ffffe0", relief="solid", borderwidth=1,
+                 font=("Segoe UI", 9), padx=6, pady=4).pack()
+        self._action_tooltip = tip
 
-        ttk.Label(config_frame, text="FileMaker file (Database):").grid(row=5, column=0, sticky="w")
+    def _hide_action_tooltip(self):
+        if self._action_tooltip:
+            self._action_tooltip.destroy()
+            self._action_tooltip = None
+
+    def _update_action_tab_state(self):
+        all_ok = all(s[0] is True for s in
+                     (self._fmp_state, self._odbc_state, self._target_state))
+        self.notebook.tab(self.action_tab, state=("normal" if all_ok else "disabled"))
+
+    # --------------------------------------------------------- config tab
+    def _build_config_tab(self, parent):
+        details = ttk.LabelFrame(parent, text="FileMaker Pro Details", padding=8)
+        details.pack(fill="x")
+
+        def field(row, label, var, hint, show=None):
+            ttk.Label(details, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 14))
+            entry = ttk.Entry(details, textvariable=var, width=26, show=show or "")
+            entry.grid(row=row, column=1, sticky="w", pady=2)
+            info = ttk.Label(details, text="ⓘ", foreground="#2563eb", cursor="question_arrow")
+            info.grid(row=row, column=2, sticky="w", padx=(4, 0))
+            Tooltip(info, hint)
+            Tooltip(entry, hint)
+            return entry
+
         self.database_var = tk.StringVar()
-        ttk.Entry(config_frame, textvariable=self.database_var, width=30).grid(row=5, column=1, sticky="w")
+        self.user_var = tk.StringVar()
+        self.pwd_var = tk.StringVar()
+        self.dsn_var = tk.StringVar()
 
-        ttk.Button(config_frame, text="Create / Update ODBC DSN", command=self._setup_odbc).grid(
-            row=6, column=0, columnspan=2, pady=(6, 0))
-        self.odbc_status = ttk.Label(config_frame, text="Checking…")
-        self.odbc_status.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        field(0, "Database Name:", self.database_var,
+              "This is the name of the FileMaker Database you want to import.")
+        field(1, "User:", self.user_var,
+              "The name of a FileMaker Pro user who has admin access. "
+              "You may need to create one.")
+        field(2, "Password:", self.pwd_var,
+              "The user's FileMaker Pro password, if assigned.", show="*")
+        field(3, "DSN:", self.dsn_var,
+              "This is the name of the ODBC connector.")
 
-        test_frame = ttk.LabelFrame(self, text="Connections", padding=8)
-        test_frame.pack(fill="x", **pad)
+        ttk.Button(details, text="Save", command=self._save_config).grid(
+            row=4, column=0, columnspan=3, pady=(8, 0))
 
-        ttk.Button(test_frame, text="Test FileMaker Connection", command=self._test_fmp).grid(row=0, column=0, sticky="w")
-        self.fmp_status = ttk.Label(test_frame, text="Not tested")
-        self.fmp_status.grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
 
-        ttk.Button(test_frame, text="Test Supabase Connection", command=self._test_target).grid(row=1, column=0, sticky="w", pady=(4, 0))
-        self.target_status = ttk.Label(test_frame, text="Not tested")
-        self.target_status.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(4, 0))
+        test_frame = ttk.LabelFrame(parent, text="Test Connections", padding=8)
+        test_frame.pack(fill="x")
+
+        header = ttk.Frame(test_frame)
+        header.pack(fill="x")
+        ttk.Button(header, text="⟳ Refresh All", command=self._refresh_all).pack(side="right")
+
+        chain = ttk.Frame(test_frame)
+        chain.pack(pady=(4, 0))
+
+        odbc_col = ttk.Frame(chain)
+        odbc_col.grid(row=0, column=2)
+        ttk.Button(odbc_col, text="Create / Update\nODBC DSN", command=self._setup_odbc,
+                   width=16).pack()
+
+        self.fmp_node, self.fmp_icon = self._make_node(
+            chain, "FileMaker Pro", self._test_fmp, col=0)
+        Tooltip(self.fmp_node, lambda: (
+            f'Make sure FileMaker Pro has "{self.database_var.get().strip() or "your database"}" '
+            f"open before testing."))
+        ttk.Label(chain, text="－－－－", foreground=GREY).grid(row=1, column=1, padx=4)
+        self.odbc_node, self.odbc_icon = self._make_node(
+            chain, "ODBC", self._refresh_odbc_status, col=2)
+        ttk.Label(chain, text="－－－－", foreground=GREY).grid(row=1, column=3, padx=4)
+        self.target_node, self.target_icon = self._make_node(
+            chain, "Supabase", self._test_target, col=4)
+
+        self.overall_status = ttk.Label(test_frame, text="", cursor="hand2")
+        self.overall_status.pack(pady=(8, 0))
+        self.overall_status.bind("<Button-1>", lambda e: self._show_status_details())
 
         if not has_password():
-            warn = ttk.Label(test_frame, text="⚠ No target password baked into this build", foreground="#b45309")
-            warn.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            ttk.Label(test_frame, text="⚠ No target password baked into this build",
+                      foreground=AMBER).pack(pady=(4, 0))
 
-        action_frame = ttk.LabelFrame(self, text="Sync", padding=8)
-        action_frame.pack(fill="x", **pad)
+    def _make_node(self, parent, label, command, col):
+        btn = ttk.Button(parent, text=label, command=command, width=14)
+        btn.grid(row=1, column=col)
+        icon = ttk.Label(parent, text=UNKNOWN, foreground=GREY, font=("Segoe UI", 11, "bold"))
+        icon.grid(row=2, column=col, pady=(2, 0))
+        return btn, icon
 
-        self.check_btn = ttk.Button(action_frame, text="Check Sync (dry run)", command=lambda: self._run_sync(dry_run=True))
-        self.check_btn.grid(row=0, column=0, sticky="w")
-        self.sync_btn = ttk.Button(action_frame, text="Sync", command=lambda: self._run_sync(dry_run=False))
-        self.sync_btn.grid(row=0, column=1, sticky="w", padx=(10, 0))
-
-        log_frame = ttk.LabelFrame(self, text="Output", padding=8)
-        log_frame.pack(fill="both", expand=True, **pad)
-
-        self.log_text = tk.Text(log_frame, height=12, state="disabled", wrap="word")
-        self.log_text.pack(fill="both", expand=True)
+    def _refresh_all(self):
+        self._test_fmp()
+        self._refresh_odbc_status()
+        self._test_target()
 
     def _load_config_into_form(self):
         cfg = local_config.load()
-        self.dsn_var.set(cfg["fmp_dsn"])
+        self.database_var.set(cfg["fmp_database"])
         self.user_var.set(cfg["fmp_user"])
         self.pwd_var.set(cfg["fmp_pwd"])
-        self.database_var.set(cfg["fmp_database"])
-        self._refresh_odbc_status()
+        self.dsn_var.set(cfg["fmp_dsn"] or DSN_NAME)
 
-    def _refresh_odbc_status(self):
-        dsn = self.dsn_var.get().strip()
-        try:
-            existing = odbc_setup.get_dsn_config(dsn)
-        except Exception as e:
-            self.odbc_status.configure(text=f"Could not check ODBC registry: {e}", foreground="#b91c1c")
-            return
-        if existing is None:
-            self.odbc_status.configure(
-                text=f'No DSN named "{dsn}" found — click "Create / Update ODBC DSN" to set it up.',
-                foreground="#b45309")
-        else:
-            self.odbc_status.configure(
-                text=f'DSN "{dsn}" exists → Database={existing.get("Database", "?")}, '
-                     f'Server={existing.get("Server", "?")}',
-                foreground="#15803d")
+    # --------------------------------------------------------- action tab
+    def _build_action_tab(self, parent):
+        actions = ttk.LabelFrame(parent, text="Actions", padding=8)
+        actions.pack(fill="x")
+
+        btn_row = ttk.Frame(actions)
+        btn_row.pack(pady=4)
+        self.check_btn = ttk.Button(btn_row, text="Check Sync", width=18,
+                                     command=lambda: self._run_sync(dry_run=True))
+        self.check_btn.grid(row=0, column=0, padx=8)
+        self.sync_btn = ttk.Button(btn_row, text="Sync", width=18,
+                                    command=lambda: self._run_sync(dry_run=False))
+        self.sync_btn.grid(row=0, column=1, padx=8)
+        self.upload_btn = ttk.Button(btn_row, text="Upload Images", width=18,
+                                      command=self._run_upload_images)
+        self.upload_btn.grid(row=0, column=2, padx=8)
+        Tooltip(self.upload_btn, "Pulls missing photos from FileMaker Pro and uploads them "
+                                  "to storage. Run Sync first so the catalog itself is up to "
+                                  "date.\n\n⚠ This scans the WHOLE archive every time, not just "
+                                  "new records -- it can take a long time (hours). Safe to "
+                                  "leave running; already-uploaded photos are skipped.")
+        self._action_buttons = (self.check_btn, self.sync_btn, self.upload_btn)
+
+        self.action_status = ttk.Label(actions, text="Idle", foreground=GREY)
+        self.action_status.pack(pady=(6, 0))
+
+        self.progress = ttk.Progressbar(actions, mode="indeterminate")
+        # not packed yet -- only shown while a sync is actually running.
+
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
+
+        log_frame = ttk.LabelFrame(parent, text="Output", padding=6)
+        log_frame.pack(fill="both", expand=True)
+        self.log_text = tk.Text(log_frame, state="disabled", wrap="word")
+        self.log_text.pack(fill="both", expand=True)
 
     # ------------------------------------------------------------- helpers
     def _log(self, line: str):
@@ -132,20 +262,57 @@ class App(tk.Tk):
     def _set_busy(self, busy: bool):
         self._busy = busy
         state = "disabled" if busy else "normal"
-        for b in (self.check_btn, self.sync_btn):
+        for b in self._action_buttons:
             b.configure(state=state)
+        self._refresh_tab_labels()
+
+    def _refresh_tab_labels(self):
+        states = [self._fmp_state[0], self._odbc_state[0], self._target_state[0]]
+        if any(s is False for s in states):
+            config_icon = BAD
+        elif all(s is True for s in states):
+            config_icon = OK
+        else:
+            config_icon = UNKNOWN
+        self.notebook.tab(self.config_tab, text=f"Config {config_icon}")
+
+        action_icon = "⏳" if self._busy else "💡"
+        self.notebook.tab(self.action_tab, text=f"Action {action_icon}")
+
+    def _refresh_overall_status(self):
+        states = {"FileMaker Pro": self._fmp_state, "ODBC": self._odbc_state,
+                  "Supabase": self._target_state}
+        if all(s[0] is True for s in states.values()):
+            self.overall_status.configure(text="✓ All OK!", foreground=GREEN)
+        elif any(s[0] is False for s in states.values()):
+            self.overall_status.configure(
+                text="⚠ There were some problems -- click here for more info", foreground=AMBER)
+        else:
+            self.overall_status.configure(text="Not all connections tested yet.", foreground=GREY)
+        self._refresh_tab_labels()
+        self._update_action_tab_state()
+
+    def _show_status_details(self):
+        lines = []
+        for name, (ok, detail) in (("FileMaker Pro", self._fmp_state),
+                                    ("ODBC", self._odbc_state),
+                                    ("Supabase", self._target_state)):
+            glyph = OK if ok is True else BAD if ok is False else UNKNOWN
+            lines.append(f"{glyph} {name}: {detail}")
+        messagebox.showinfo("Connection details", "\n\n".join(lines))
 
     # -------------------------------------------------------------- config
     def _save_config(self):
-        local_config.save(self.dsn_var.get().strip(), self.user_var.get().strip(),
+        dsn = self.dsn_var.get().strip() or DSN_NAME
+        local_config.save(dsn, self.user_var.get().strip(),
                            self.pwd_var.get(), self.database_var.get().strip())
         messagebox.showinfo("Saved", "FileMaker connection details saved.")
 
     def _setup_odbc(self):
-        dsn = self.dsn_var.get().strip()
+        dsn = self.dsn_var.get().strip() or DSN_NAME
         database = self.database_var.get().strip()
-        if not dsn or not database:
-            messagebox.showwarning("Missing details", "Enter both a DSN name and the FileMaker file name first.")
+        if not database:
+            messagebox.showwarning("Missing details", "Enter the FileMaker Database Name first.")
             return
 
         ok, msg = odbc_setup.create_or_update_dsn(dsn, database)
@@ -156,51 +323,166 @@ class App(tk.Tk):
             messagebox.showerror("ODBC DSN setup failed", msg)
         self._refresh_odbc_status()
 
+    def _refresh_odbc_status(self):
+        dsn = self.dsn_var.get().strip() or DSN_NAME
+        try:
+            existing = odbc_setup.get_dsn_config(dsn)
+        except Exception as e:
+            self._odbc_state = (False, f"Could not check ODBC registry: {e}")
+        else:
+            if existing is None:
+                self._odbc_state = (False, f'No DSN named "{dsn}" found -- '
+                                            f'use "Create / Update ODBC DSN".')
+            else:
+                self._odbc_state = (True, f'DSN "{dsn}" -> '
+                                           f'Database={existing.get("Database", "?")}, '
+                                           f'Server={existing.get("Server", "?")}')
+        ok, detail = self._odbc_state
+        self.odbc_icon.configure(text=(OK if ok else BAD), foreground=(GREEN if ok else RED))
+        self._refresh_overall_status()
+
     # ---------------------------------------------------------- connections
     def _test_fmp(self):
-        dsn, user, pwd = self.dsn_var.get().strip(), self.user_var.get().strip(), self.pwd_var.get()
+        dsn = self.dsn_var.get().strip() or DSN_NAME
+        user, pwd = self.user_var.get().strip(), self.pwd_var.get()
+        self.fmp_icon.configure(text=UNKNOWN, foreground=GREY)
 
         def worker():
             ok, msg = connections.test_filemaker(dsn, user, pwd)
-            self.after(0, lambda: self.fmp_status.configure(
-                text=("✓ " if ok else "✗ ") + msg, foreground=("#15803d" if ok else "#b91c1c")))
+            self._fmp_state = (ok, msg)
+
+            def update():
+                self.fmp_icon.configure(text=(OK if ok else BAD),
+                                         foreground=(GREEN if ok else RED))
+                self._refresh_overall_status()
+            self.after(0, update)
 
         threading.Thread(target=worker, daemon=True).start()
-        self.fmp_status.configure(text="Testing…", foreground="black")
 
     def _test_target(self):
+        self.target_icon.configure(text=UNKNOWN, foreground=GREY)
+
         def worker():
             ok, msg = connections.test_target()
-            self.after(0, lambda: self.target_status.configure(
-                text=("✓ " if ok else "✗ ") + msg, foreground=("#15803d" if ok else "#b91c1c")))
+            self._target_state = (ok, msg)
+
+            def update():
+                self.target_icon.configure(text=(OK if ok else BAD),
+                                            foreground=(GREEN if ok else RED))
+                self._refresh_overall_status()
+            self.after(0, update)
 
         threading.Thread(target=worker, daemon=True).start()
-        self.target_status.configure(text="Testing…", foreground="black")
 
     # ---------------------------------------------------------------- sync
     def _run_sync(self, dry_run: bool):
+        label = "Check Sync" if dry_run else "Sync"
+        self._run_action(label, lambda on_line: sync_runner.run_sync(dry_run, on_line=on_line),
+                          summarize=self._summarize_result)
+
+    def _run_upload_images(self):
+        if not has_service_key():
+            messagebox.showerror(
+                "Not configured",
+                "This build has no Storage service key baked in — contact support.")
+            return
+        if not messagebox.askyesno(
+            "This can take a long time",
+            "Upload Images scans the WHOLE archive every time, not just new records -- "
+            "this can take hours. Already-uploaded photos are skipped, so it's safe to "
+            "leave running or click again later.\n\nStart now?",
+        ):
+            return
+        self._run_action("Upload Images", sync_runner.run_upload_images,
+                          summarize=self._summarize_upload_result)
+
+    def _run_action(self, label: str, run_fn, summarize=None):
+        """Shared plumbing for every long-running Action button: busy-state,
+        progress bar, status line, live log, and a friendly finish message.
+        summarize (if given) receives the full list of captured output
+        lines and returns the text to show on success."""
         if self._busy:
             return
-        if not local_config.is_configured():
-            messagebox.showwarning("Not configured", "Set and save your FileMaker connection details first.")
+        if not local_config.is_configured() or not self.database_var.get().strip():
+            messagebox.showwarning("Not configured", "Set and save your FileMaker details first.")
             return
         if not has_password():
             messagebox.showerror("Not configured", "This build has no Supabase target password baked in — contact support.")
             return
 
         self._set_busy(True)
-        self._log(f"--- {'Check Sync' if dry_run else 'Sync'} starting ---")
+        self.progress.pack(fill="x", pady=(6, 0))
+        self.progress.start(12)
+        self.action_status.configure(text=f"⏳ Running {label}...", foreground=GREY)
+        self._log(f"--- {label} starting ---")
+
+        lines: list[str] = []
+
+        def capture(line):
+            self._log(line)
+            lines.append(line)
 
         def worker():
             try:
-                code = sync_runner.run_sync(dry_run, on_line=self._log)
+                code = run_fn(capture)
                 self._log(f"--- finished (exit {code}) ---")
+                if code == 0:
+                    msg = summarize(lines) if summarize else "Finished"
+                    self.after(0, lambda: self.action_status.configure(text=f"✓ {msg}", foreground=GREEN))
+                else:
+                    self.after(0, lambda: self.action_status.configure(
+                        text=f"✗ {label} failed (exit {code}) — see Output below", foreground=RED))
             except Exception as e:
                 self._log(f"ERROR: {e}")
+                self.after(0, lambda: self.action_status.configure(
+                    text=f"✗ {label} failed — see Output below", foreground=RED))
             finally:
-                self.after(0, lambda: self._set_busy(False))
+                self.after(0, self._finish_sync_ui)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_sync_ui(self):
+        self._set_busy(False)
+        self.progress.stop()
+        self.progress.pack_forget()
+
+    @staticmethod
+    def _summarize_result(lines: list[str]) -> str:
+        summary = {}
+        for line in reversed(lines):
+            try:
+                summary = json.loads(line)
+                break
+            except (ValueError, TypeError):
+                continue
+        if not summary:
+            return "Finished"
+        if summary.get("dry_run"):
+            delta = summary.get("delta", 0)
+            return (f"Check complete — {delta} row(s) would sync"
+                    if delta else "Check complete — up to date, nothing to sync")
+        verified = summary.get("verified")
+        if verified is not None:
+            real_changes = summary.get("real_changes", 0)
+            return (f"Finished — {verified} row(s) synced ({real_changes} real change(s))"
+                    if verified else "Finished — up to date, nothing to sync")
+        return "Finished"
+
+    @staticmethod
+    def _summarize_upload_result(lines: list[str]) -> str:
+        # upload_images_oci.py's own final line, e.g.
+        # "Done. uploaded=3 skipped(existing)=140 failed=0"
+        pattern = re.compile(r"uploaded=(\d+)\s+skipped\(existing\)=(\d+)\s+failed=(\d+)")
+        for line in reversed(lines):
+            m = pattern.search(line)
+            if m:
+                uploaded, skipped, failed = m.groups()
+                if failed != "0":
+                    return f"Finished with problems — {uploaded} uploaded, {failed} failed"
+                if uploaded == "0":
+                    return "Finished — no new images to upload"
+                return f"Finished — {uploaded} image(s) uploaded"
+        return "Finished"
 
 
 def main():

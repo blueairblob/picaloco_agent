@@ -2,6 +2,9 @@ pyodbc
 psycopg2-binary
 sqlalchemy
 pandas
-tomli; python_version < "3.11"
+tomli
 python-dotenv
 pyinstaller
+requests
+tqdm
+pillow

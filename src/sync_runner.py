@@ -1,24 +1,58 @@
 """
-sync_runner.py — drives vendor/run_incremental_sync.py exactly as-is (no
-modifications to that script), the same way filemaker_sync's own GUI drives
-its scripts: a subprocess, not an import, since these scripts rely on
+sync_runner.py — drives vendor/scripts/run_incremental_sync.py exactly as-is
+(no modifications to that script), the same way filemaker_sync's own GUI
+drives its scripts: a subprocess, not an import, since these scripts rely on
 module-level globals set up through their own __main__ block.
 
 Regenerates vendor/config.toml from local_config (FMP side) + target_config
 (hardcoded oci side) before every run, so the vendored scripts always see a
 config.toml identical in shape to filemaker_sync's own -- only the values
 differ (the scoped picaloco_agent role instead of the migration superuser).
+
+FROZEN-APP NOTE (why this isn't just `sys.executable`): a PyInstaller-frozen
+exe is not a general-purpose Python interpreter -- `sys.executable` inside
+one points at the frozen exe itself, which can't be handed an arbitrary
+.py path to run (there's no separate interpreter to invoke). Worse,
+run_incremental_sync.py's OWN internal subprocess calls (to
+filemaker_extract.py/db_dml_loader.py) use `sys.executable` too, so even a
+self-relaunch trick on this one call wouldn't fix those nested ones.
+
+The fix: ship a real, separate, redistributable Python (the official
+"embeddable package" from python.org, with pyodbc/psycopg2-binary/pandas/
+sqlalchemy/tomli/python-dotenv installed into it -- see build_exe.py) as
+plain files alongside the installed .exe, and always launch the vendored
+scripts through THAT interpreter, never through sys.executable when frozen.
+Since sys.executable inside a script run by a real interpreter correctly
+reflects that interpreter's own path, run_incremental_sync.py's nested
+subprocess calls work correctly with zero modification to the vendored
+scripts.
+
+Unfrozen (running from source, as during development), the developer's own
+active Python (sys.executable) already has everything installed and is used
+directly -- no bundled runtime needed.
 """
 from __future__ import annotations
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Optional
 
 from target_config import TARGET
+from paths import app_dir
 import local_config
 
-VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor"
+
+def worker_python() -> str:
+    """The interpreter used to run the vendored scripts. Frozen: the bundled
+    runtime (see build_exe.py). Unfrozen: whatever's already running this."""
+    if getattr(sys, "frozen", False):
+        return str(app_dir() / "runtime" / "python.exe")
+    return sys.executable
+
+
+VENDOR_DIR = app_dir() / "vendor"
+SCRIPTS_DIR = VENDOR_DIR / "scripts"
 CONFIG_PATH = VENDOR_DIR / "config.toml"
 
 CONFIG_TEMPLATE = """\
@@ -28,7 +62,7 @@ CONFIG_TEMPLATE = """\
 [database.source]
 dsn = "{fmp_dsn}"
 user = "{fmp_user}"
-pwd = ""
+pwd = "{fmp_pwd}"
 host = "127.0.0.1"
 port = ""
 type = "odbc"
@@ -52,6 +86,13 @@ user = "{tgt_user}"
 pwd = "Ref env: PICALOCO_AGENT_DB_PWD (resolved via RAT_TARGET_PWD_OCI at run time)"
 port = "{tgt_port}"
 
+[storage]
+# oci's Supabase Storage -- upload_images_oci.py has no --target-profile of
+# its own (Storage isn't multi-profile the way Postgres is), it reads this
+# section directly. Secret-free -- the service_role key is env-only.
+public_url = "https://huey.taila2eeb2.ts.net"
+bucket = "picaloco"
+
 [export]
 # filemaker_extract.py reads [export].path unconditionally at startup even
 # in --db-exp mode (no file export happens), and db_dml_loader.py's
@@ -67,13 +108,30 @@ thumbnail_path = "webp_mobile"
 """
 
 
+def _toml_escape(s: str) -> str:
+    """Escape a value for a TOML basic string. fmp_pwd is user-typed and
+    written into config.toml verbatim otherwise -- an unescaped quote or
+    backslash in a real password would corrupt the file every other
+    vendored script then tries to parse."""
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def write_config() -> None:
+    """Regenerates vendor/config.toml with the REAL FileMaker password, not
+    a placeholder -- nested subprocess calls the vendored scripts make to
+    each other (e.g. run_incremental_sync.py's own calls to
+    filemaker_extract.py) read it from config.toml, not from any --pwd CLI
+    arg passed at this top level. Harmless only by coincidence so far since
+    the 'train' account has no password; a real FMP password would have
+    silently gone unused otherwise."""
     fmp = local_config.load()
     export_dir = local_config.config_dir() / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
+    VENDOR_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(
         CONFIG_TEMPLATE.format(
             fmp_dsn=fmp["fmp_dsn"], fmp_user=fmp["fmp_user"],
+            fmp_pwd=_toml_escape(fmp["fmp_pwd"]),
             tgt_host=TARGET["host"], tgt_dbname=TARGET["dbname"],
             tgt_user=TARGET["user"], tgt_port=TARGET["port"],
             export_path=str(export_dir).replace("\\", "/"),
@@ -82,27 +140,24 @@ def write_config() -> None:
     )
 
 
-def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None) -> int:
-    """Runs vendor/run_incremental_sync.py, streaming output line-by-line to
-    on_line (if given). Returns the subprocess exit code."""
-    fmp = local_config.load()
-    write_config()
-
-    cmd = [
-        sys.executable, str(VENDOR_DIR / "run_incremental_sync.py"),
-        "--target-profile", "oci",
-        "--dsn", fmp["fmp_dsn"], "--user", fmp["fmp_user"], "--pwd", fmp["fmp_pwd"],
-        "--user-id", "picaloco-agent",
-    ]
-    if dry_run:
-        cmd.append("--dry-run")
-
-    import os
+def _base_env() -> dict:
     env = dict(os.environ)
     env["RAT_TARGET_PWD_OCI"] = TARGET["pwd"]
+    env["RAT_OCI_SERVICE_KEY"] = TARGET["service_key"]
+    # The bundled runtime must never resolve packages from outside its own
+    # Lib/site-packages (confirmed live: pip silently "already satisfies"
+    # from the machine's per-user site-packages otherwise) -- irrelevant
+    # unfrozen (sys.executable there is the developer's own interpreter).
+    if getattr(sys, "frozen", False):
+        env["PYTHONNOUSERSITE"] = "1"
+    return env
 
+
+def _run_worker(cmd: list[str], on_line: Optional[Callable[[str], None]] = None) -> int:
+    """Runs one vendored script as a subprocess, streaming its output
+    line-by-line to on_line (if given). Returns the subprocess exit code."""
     proc = subprocess.Popen(
-        cmd, cwd=str(VENDOR_DIR), env=env,
+        cmd, cwd=str(VENDOR_DIR), env=_base_env(),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
     )
@@ -111,3 +166,74 @@ def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None) -> 
             on_line(line.rstrip("\n"))
     proc.wait()
     return proc.returncode
+
+
+def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None) -> int:
+    """Runs vendor/scripts/run_incremental_sync.py."""
+    fmp = local_config.load()
+    write_config()
+
+    cmd = [
+        worker_python(), str(SCRIPTS_DIR / "run_incremental_sync.py"),
+        "--target-profile", "oci",
+        "--dsn", fmp["fmp_dsn"], "--user", fmp["fmp_user"], "--pwd", fmp["fmp_pwd"],
+        "--user-id", "picaloco-agent",
+    ]
+    if dry_run:
+        cmd.append("--dry-run")
+    return _run_worker(cmd, on_line)
+
+
+def run_upload_images(on_line: Optional[Callable[[str], None]] = None) -> int:
+    """Two steps, same order filemaker_sync's own disaster-recovery
+    reference documents as proven at full scale (devlog/worksheet.md's
+    "Reference: Disaster Recovery" section):
+      1. filemaker_extract.py --get-images -- pulls FileMaker's container-
+         field images to local .jpg/.webp files, skipping the local file
+         WRITE for ones that already exist.
+      2. upload_images_oci.py -- uploads whatever's locally present but not
+         yet in oci's Storage (diffs a bucket listing against the local
+         file list up front, so this step is cheap to re-run).
+
+    CONFIRMED LIVE, ACCEPTED, NOT A BUG: step 1 is NOT incremental at the
+    FileMaker end -- --image-nos-file does not scope its "images" blob
+    query (unlike the ratcatalogue DML query, which it does scope). Every
+    run fetches container-field data for the ENTIRE catalog over ODBC
+    (confirmed: a scoped test still logged "images: Has 141262 rows"),
+    only the local file write is skip-if-exists. This can take hours.
+    Deliberately shipped this way (user's explicit choice when presented
+    with the alternative -- fixing filemaker_extract.py's image query to
+    support real scoping -- as separate, bigger, not-now work). The GUI
+    warns and asks for confirmation before starting; don't silently "fix"
+    this by adding scoping flags that don't actually work server-side.
+
+    KNOWN GAP, not fixed here: filemaker_extract.py's --get-images only
+    produces the FULL-SIZE "webp" variant (~13KB/file) -- the thumbnail
+    "webp_mobile" variant (~5.6KB/file) picaloco_web actually expects at
+    that storage path came from the original one-time 141k-image migration,
+    not from any documented live-generation step in this pipeline. So
+    --webp-dir is pointed at the full-size folder deliberately: newly
+    synced images WILL upload and work, just as larger files than the
+    historical ones, until proper thumbnail generation exists somewhere in
+    this pipeline (a real, separate piece of work -- flagged, not silently
+    guessed at).
+    """
+    write_config()
+
+    # filemaker_extract.py has no --dsn/--user/--pwd CLI overrides at all --
+    # FileMaker credentials come purely from config.toml's [database.source]
+    # (which write_config() just wrote with the real password, see its own
+    # docstring for why that fix mattered).
+    code = _run_worker([
+        worker_python(), str(SCRIPTS_DIR / "filemaker_extract.py"),
+        "--get-images", "--target-profile", "oci",
+    ], on_line)
+    if code != 0:
+        return code
+
+    export_dir = local_config.config_dir() / "export"
+    webp_dir = export_dir / "images" / "webp"
+    return _run_worker([
+        worker_python(), str(SCRIPTS_DIR / "upload_images_oci.py"),
+        "--webp-dir", str(webp_dir),
+    ], on_line)

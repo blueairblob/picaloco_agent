@@ -28,8 +28,14 @@ def config_path() -> Path:
     return config_dir() / "config.json"
 
 
+# The ODBC DSN's own name is an internal implementation detail (an
+# arbitrary label), not something the admin needs to see or choose --
+# fixed, not user-facing. What actually varies per install is the FileMaker
+# file name itself ("Database" below).
+DSN_NAME = "rat"
+
 DEFAULTS = {
-    "fmp_dsn": "rat",
+    "fmp_dsn": DSN_NAME,
     "fmp_user": "train",
     "fmp_pwd": "",
     "fmp_database": "RATcatalogue",  # the FileMaker file name -- ODBC DSN's "Database" setting

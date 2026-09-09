@@ -24,6 +24,17 @@ ships to a remote desktop outside continuous control; a scoped role keeps a
 worst-case leak contained. See ../create_agent_role.sql for the exact
 CREATE ROLE / GRANT statements — that SQL has to be run by a human against
 live oci (DDL/GRANT gets auto-blocked for Claude), not generated here.
+
+SERVICE_KEY (Storage upload, for the Upload Images action) is a materially
+BIGGER risk than the scoped DB role above: Supabase's service_role key
+bypasses RLS across the ENTIRE database and Storage, not just images -- there
+is no narrower "Storage-only" credential in this project today. Baked in
+here anyway, same build-time mechanism as the DB password, because
+upload_images_oci.py (vendored unmodified) already requires it and building
+a properly scoped alternative (a custom Storage RLS policy + a dedicated
+JWT-issuing mechanism) is real, separate work, not something to improvise
+silently. Flagged here deliberately -- if this app's risk posture ever gets
+formally reviewed, this is the item to revisit first.
 """
 from __future__ import annotations
 import os
@@ -40,6 +51,11 @@ try:
 except ImportError:
     _BAKED_PWD = None
 
+try:
+    from _secret import PICALOCO_AGENT_SERVICE_KEY as _BAKED_SERVICE_KEY
+except ImportError:
+    _BAKED_SERVICE_KEY = None
+
 TARGET = {
     "host": "huey.taila2eeb2.ts.net",
     "port": "5432",
@@ -52,8 +68,13 @@ TARGET = {
     "mig_schema": "rat_migration",
     "tgt_schema": "rat",
     "pwd": _BAKED_PWD or os.environ.get("PICALOCO_AGENT_DB_PWD", ""),
+    "service_key": _BAKED_SERVICE_KEY or os.environ.get("PICALOCO_AGENT_SERVICE_KEY", ""),
 }
 
 
 def has_password() -> bool:
     return bool(TARGET["pwd"])
+
+
+def has_service_key() -> bool:
+    return bool(TARGET["service_key"])
