@@ -168,8 +168,11 @@ def _run_worker(cmd: list[str], on_line: Optional[Callable[[str], None]] = None)
     return proc.returncode
 
 
-def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None) -> int:
-    """Runs vendor/scripts/run_incremental_sync.py."""
+def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None, debug: bool = False) -> int:
+    """Runs vendor/scripts/run_incremental_sync.py. debug forwards --debug,
+    which that script passes on to every filemaker_extract.py subprocess call
+    it makes -- including its own per-record image step -- raising their log
+    level and un-suppressing their normally-hidden per-image progress bars."""
     fmp = local_config.load()
     write_config()
 
@@ -181,10 +184,12 @@ def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None) -> 
     ]
     if dry_run:
         cmd.append("--dry-run")
+    if debug:
+        cmd.append("--debug")
     return _run_worker(cmd, on_line)
 
 
-def run_upload_images(on_line: Optional[Callable[[str], None]] = None) -> int:
+def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bool = False) -> int:
     """Two steps, same order filemaker_sync's own disaster-recovery
     reference documents as proven at full scale (devlog/worksheet.md's
     "Reference: Disaster Recovery" section):
@@ -195,17 +200,20 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None) -> int:
          yet in oci's Storage (diffs a bucket listing against the local
          file list up front, so this step is cheap to re-run).
 
-    CONFIRMED LIVE, ACCEPTED, NOT A BUG: step 1 is NOT incremental at the
-    FileMaker end -- --image-nos-file does not scope its "images" blob
-    query (unlike the ratcatalogue DML query, which it does scope). Every
-    run fetches container-field data for the ENTIRE catalog over ODBC
-    (confirmed: a scoped test still logged "images: Has 141262 rows"),
-    only the local file write is skip-if-exists. This can take hours.
-    Deliberately shipped this way (user's explicit choice when presented
-    with the alternative -- fixing filemaker_extract.py's image query to
-    support real scoping -- as separate, bigger, not-now work). The GUI
-    warns and asks for confirmation before starting; don't silently "fix"
-    this by adding scoping flags that don't actually work server-side.
+    Deliberately a FULL-CATALOG pass, not a scoped one -- unlike the regular
+    Sync button (whose run_incremental_sync.py now extracts+uploads images
+    for exactly its own verified delta, using filemaker_extract.py's
+    --image-nos-file, which now DOES scope the images blob query too, not
+    just ratcatalogue's DML), this action deliberately omits
+    --image-nos-file so it can serve as a full backfill/disaster-recovery
+    pass -- every run fetches container-field data for the ENTIRE catalog
+    over ODBC, only the local file write is skip-if-exists. This can take
+    hours. The GUI warns and asks for confirmation before starting.
+
+    debug forwards --debug to the filemaker_extract.py call, raising its log
+    level and un-suppressing its normally-hidden per-image progress bar --
+    at this full-catalog scale (141k+ images) expect that to flood the log;
+    off by default for exactly that reason.
 
     KNOWN GAP, not fixed here: filemaker_extract.py's --get-images only
     produces the FULL-SIZE "webp" variant (~13KB/file) -- the thumbnail
@@ -224,10 +232,13 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None) -> int:
     # FileMaker credentials come purely from config.toml's [database.source]
     # (which write_config() just wrote with the real password, see its own
     # docstring for why that fix mattered).
-    code = _run_worker([
+    cmd = [
         worker_python(), str(SCRIPTS_DIR / "filemaker_extract.py"),
         "--get-images", "--target-profile", "oci",
-    ], on_line)
+    ]
+    if debug:
+        cmd.append("--debug")
+    code = _run_worker(cmd, on_line)
     if code != 0:
         return code
 

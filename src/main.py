@@ -247,6 +247,14 @@ class App(tk.Tk):
 
         log_frame = ttk.LabelFrame(parent, text="Output", padding=6)
         log_frame.pack(fill="both", expand=True)
+        self.debug_var = tk.BooleanVar(value=False)
+        debug_check = ttk.Checkbutton(log_frame, text="Debug (verbose image-export progress)",
+                                       variable=self.debug_var)
+        debug_check.pack(anchor="w")
+        Tooltip(debug_check, "Off by default because it floods this log -- a full sync's own "
+                              "image step, and especially Upload Images' full-catalog pass, "
+                              "logs a progress update every few rows. Turn on only when you "
+                              "need to see that detail.")
         self.log_text = tk.Text(log_frame, state="disabled", wrap="word")
         self.log_text.pack(fill="both", expand=True)
 
@@ -377,7 +385,8 @@ class App(tk.Tk):
     # ---------------------------------------------------------------- sync
     def _run_sync(self, dry_run: bool):
         label = "Check Sync" if dry_run else "Sync"
-        self._run_action(label, lambda on_line: sync_runner.run_sync(dry_run, on_line=on_line),
+        debug = self.debug_var.get()
+        self._run_action(label, lambda on_line: sync_runner.run_sync(dry_run, on_line=on_line, debug=debug),
                           summarize=self._summarize_result)
 
     def _run_upload_images(self):
@@ -393,7 +402,8 @@ class App(tk.Tk):
             "leave running or click again later.\n\nStart now?",
         ):
             return
-        self._run_action("Upload Images", sync_runner.run_upload_images,
+        debug = self.debug_var.get()
+        self._run_action("Upload Images", lambda on_line: sync_runner.run_upload_images(on_line=on_line, debug=debug),
                           summarize=self._summarize_upload_result)
 
     def _run_action(self, label: str, run_fn, summarize=None):
