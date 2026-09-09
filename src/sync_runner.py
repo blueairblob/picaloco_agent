@@ -33,6 +33,7 @@ directly -- no bundled runtime needed.
 """
 from __future__ import annotations
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -106,6 +107,44 @@ prefix = "rat"
 image_path = "images"
 thumbnail_path = "webp_mobile"
 """
+
+
+def image_cache_dir() -> Path:
+    """Where filemaker_extract.py --get-images stages local .webp files
+    before upload_images_oci.py pushes them to oci's Storage -- a permanent
+    local cache, not temporary staging: nothing ever deletes a file from
+    here on its own (only skip-if-exists on write), so it just accumulates.
+    Kept as its own function since both the sync flow and the Clear Local
+    Image Cache menu action need to agree on exactly this path."""
+    return local_config.config_dir() / "export" / "images"
+
+
+def image_cache_stats() -> tuple[int, int]:
+    """(file_count, total_bytes) currently sitting in image_cache_dir() --
+    for showing the admin what "Clear Local Image Cache" would actually
+    free before they confirm it."""
+    d = image_cache_dir()
+    if not d.is_dir():
+        return 0, 0
+    count = 0
+    total = 0
+    for f in d.rglob("*"):
+        if f.is_file():
+            count += 1
+            total += f.stat().st_size
+    return count, total
+
+
+def clear_image_cache() -> None:
+    """Deletes the local image cache entirely. Safe to do at any time --
+    everything here is a reproducible extract from FileMaker, not
+    authoritative data; the next Sync/Upload Images just re-pulls whatever
+    it needs (a routine Sync's own delta is tiny; a full Upload Images
+    backfill re-walks all 141k+ rows over ODBC again, same as any other
+    time the cache is cold)."""
+    d = image_cache_dir()
+    if d.is_dir():
+        shutil.rmtree(d)
 
 
 def _toml_escape(s: str) -> str:

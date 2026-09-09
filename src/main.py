@@ -58,9 +58,39 @@ class App(tk.Tk):
     def _build_menu(self):
         menubar = tk.Menu(self)
         self.config(menu=menubar)
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Tools", menu=tools_menu)
+        tools_menu.add_command(label="Clear Local Image Cache...", command=self._clear_image_cache)
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Help", menu=help_menu)
         help_menu.add_command(label="About", command=self._show_about)
+
+    def _clear_image_cache(self):
+        count, total_bytes = sync_runner.image_cache_stats()
+        if count == 0:
+            messagebox.showinfo("Clear Local Image Cache", "Nothing cached locally right now.")
+            return
+        mb = total_bytes / (1024 * 1024)
+        if not messagebox.askyesno(
+            "Clear Local Image Cache",
+            f"This deletes {count} locally-cached image file(s) ({mb:.0f} MB) from this "
+            f"computer only -- oci's Storage is unaffected, nothing already uploaded is lost.\n\n"
+            f"The next Sync or Upload Images will simply re-pull whatever it needs from "
+            f"FileMaker Pro again (a routine Sync's own delta is small; a full Upload Images "
+            f"backfill re-walks the whole archive over ODBC, same as any other cold-cache run).\n\n"
+            f"Clear it now?",
+        ):
+            return
+
+        def worker():
+            try:
+                sync_runner.clear_image_cache()
+                self.after(0, lambda: messagebox.showinfo(
+                    "Clear Local Image Cache", f"Freed {mb:.0f} MB."))
+            except Exception as e:
+                self.after(0, lambda: messagebox.showerror("Clear Local Image Cache", f"Failed: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _show_about(self):
         messagebox.showinfo(
