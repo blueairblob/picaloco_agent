@@ -481,17 +481,23 @@ class App(tk.Tk):
     @staticmethod
     def _summarize_upload_result(lines: list[str]) -> str:
         # upload_images_oci.py's own final line, e.g.
-        # "Done. uploaded=3 skipped(existing)=140 failed=0"
-        pattern = re.compile(r"uploaded=(\d+)\s+skipped\(existing\)=(\d+)\s+failed=(\d+)")
+        # "Done. uploaded=3 skipped(existing)=140 known_invalid_key=46 failed=0"
+        # known_invalid_key is a known, permanent data-quality issue (a handful of
+        # image_nos with a character Supabase Storage rejects, see
+        # filemaker_sync/devlog/worksheet.md Session 16) -- it always reproduces
+        # the same way and is deliberately NOT counted as a failure, so it
+        # doesn't read as "something's wrong" on an otherwise-healthy run.
+        pattern = re.compile(r"uploaded=(\d+)\s+skipped\(existing\)=(\d+)\s+known_invalid_key=(\d+)\s+failed=(\d+)")
         for line in reversed(lines):
             m = pattern.search(line)
             if m:
-                uploaded, skipped, failed = m.groups()
+                uploaded, skipped, known_invalid, failed = m.groups()
                 if failed != "0":
                     return f"Finished with problems — {uploaded} uploaded, {failed} failed"
+                suffix = f" ({known_invalid} known data issue(s) skipped, not new)" if known_invalid != "0" else ""
                 if uploaded == "0":
-                    return "Finished — no new images to upload"
-                return f"Finished — {uploaded} image(s) uploaded"
+                    return f"Finished — no new images to upload{suffix}"
+                return f"Finished — {uploaded} image(s) uploaded{suffix}"
         return "Finished"
 
 
