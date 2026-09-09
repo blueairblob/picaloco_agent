@@ -549,7 +549,8 @@ class App(tk.Tk):
                 uploaded, skipped, known_invalid, failed = m.groups()
                 if failed != "0":
                     return f"Finished with problems — {uploaded} uploaded, {failed} failed"
-                suffix = f" ({known_invalid} known data issue(s) skipped, not new)" if known_invalid != "0" else ""
+                suffix = (f" ({known_invalid} known data issue(s) skipped, not new — "
+                          f"see the report in the export folder)" if known_invalid != "0" else "")
                 if uploaded == "0":
                     return f"Finished — no new images to upload{suffix}"
                 return f"Finished — {uploaded} image(s) uploaded{suffix}"
