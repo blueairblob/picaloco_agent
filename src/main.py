@@ -68,7 +68,7 @@ class App(tk.Tk):
         help_menu.add_command(label="About", command=self._show_about)
 
     def _open_export_folder(self):
-        # Where the image cache AND any quarantine_report_*.xlsx land --
+        # Where the image cache AND any rejects_*.xlsx report land --
         # same folder sync_runner.py already writes both to.
         folder = local_config.config_dir() / "export"
         folder.mkdir(parents=True, exist_ok=True)
@@ -520,7 +520,7 @@ class App(tk.Tk):
         if verified is not None:
             real_changes = summary.get("real_changes", 0)
             rejected = summary.get("rejected", 0)
-            rejected_note = (f" — {rejected} rejected, see quarantine report in the export folder"
+            rejected_note = (f" — {rejected} rejected, see the rejects report in the export folder"
                               if rejected else "")
             return (f"Finished — {verified} row(s) synced ({real_changes} real change(s){repaired_note}){rejected_note}"
                     if verified or rejected else "Finished — up to date, nothing to sync")
