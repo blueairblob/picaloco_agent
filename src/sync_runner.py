@@ -231,7 +231,7 @@ def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None, deb
 
 def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bool = False) -> int:
     """GAP-SCOPED, not a full-catalog walk (changed 2026-09-09 -- see git log
-    for the prior full-scan version and why it existed). Three steps:
+    for the prior full-scan version and why it existed). Four steps:
 
       1. upload_images_oci.py --list-missing -- a Postgres query against
          rat.catalog plus a Storage bucket listing, diffed to find exactly
@@ -239,8 +239,15 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
          FileMaker/ODBC involved at all. On a healthy system this is just
          the permanently-quarantined InvalidKey rows (see that script's
          InvalidKeyError), not the whole archive.
+      1.5. db_sync_manifest.py --list-image-nos -- a live FileMaker skinny
+         scan, filtering step 1's list down to image_nos that still
+         actually exist in the source. Confirmed live, 2026-09-09: without
+         this, step 1's list included stale/garbage rat.catalog rows (e.g.
+         "Class 1400 (102)", "Porto Tram") with no corresponding FileMaker
+         row at all -- nothing this tool can ever fix, and misleading to
+         report as "missing" the way a real, still-sourced gap is.
       2. filemaker_extract.py --get-images --image-nos-file <missing> --
-         pulls container-field photos for ONLY that missing set. This is
+         pulls container-field photos for ONLY that filtered set. This is
          what makes step 1 worth doing: --image-nos-file now scopes the
          images blob query too (not just ratcatalogue's DML), so this is
          fast instead of walking all 141k+ rows over ODBC every run.
@@ -251,7 +258,7 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
          "ask again every time" transparency, not a proper re-fix).
 
     Falls back to nothing extracted/uploaded (exit 0, log line only) if
-    step 1 finds nothing missing -- the common case once the archive is
+    the filtered list ends up empty -- the common case once the archive is
     fully synced, and now near-instant instead of a multi-hour no-op.
 
     debug forwards --debug to every subprocess call this makes -- raises
@@ -283,14 +290,45 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
         code = _run_worker(list_cmd, on_line)
         if code != 0:
             return code
-        missing = [line.strip() for line in
-                   Path(missing_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+        missing_raw = [line.strip() for line in
+                       Path(missing_file).read_text(encoding="utf-8").splitlines() if line.strip()]
     finally:
         os.unlink(missing_file)
 
-    if not missing:
+    if not missing_raw:
         if on_line:
             on_line("Nothing missing from oci Storage -- up to date, nothing to extract or upload.")
+        return 0
+
+    # 1.5. Filter down to image_nos still actually in FileMaker -- see
+    # docstring above. A live skinny scan, not a full DML extract -- cheap.
+    fmp = local_config.load()
+    fd_src, source_file = tempfile.mkstemp(suffix=".txt", text=True)
+    os.close(fd_src)
+    try:
+        scan_cmd = [
+            worker_python(), str(SCRIPTS_DIR / "db_sync_manifest.py"),
+            "--list-image-nos", source_file,
+            "--dsn", fmp["fmp_dsn"], "--user", fmp["fmp_user"], "--pwd", fmp["fmp_pwd"],
+        ]
+        code = _run_worker(scan_cmd, on_line)
+        if code != 0:
+            return code
+        source_image_nos = {line.strip() for line in
+                             Path(source_file).read_text(encoding="utf-8").splitlines() if line.strip()}
+    finally:
+        os.unlink(source_file)
+
+    missing = sorted(set(missing_raw) & source_image_nos)
+    stale = len(missing_raw) - len(missing)
+    if stale and on_line:
+        on_line(f"{stale} of {len(missing_raw)} missing image_no(s) no longer exist in FileMaker at all "
+                f"-- not reported, nothing this tool can fix for them.")
+
+    if not missing:
+        if on_line:
+            on_line("Nothing missing from oci Storage (after filtering to what's actually still in "
+                     "FileMaker) -- up to date, nothing to extract or upload.")
         return 0
 
     # 2. Extract just the missing image_nos from FileMaker (scoped, fast).
