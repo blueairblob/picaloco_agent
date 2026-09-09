@@ -244,7 +244,10 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
 
     export_dir = local_config.config_dir() / "export"
     webp_dir = export_dir / "images" / "webp"
-    return _run_worker([
+    upload_cmd = [
         worker_python(), str(SCRIPTS_DIR / "upload_images_oci.py"),
         "--webp-dir", str(webp_dir),
-    ], on_line)
+    ]
+    if debug:
+        upload_cmd.append("--debug")
+    return _run_worker(upload_cmd, on_line)
