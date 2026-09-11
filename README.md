@@ -5,16 +5,19 @@ FileMaker Pro desktop. Not a rewrite of `filemaker_sync` — it wraps its
 scripts, unmodified, behind a small window with seven actions:
 
 1. **Set/Config** — the FileMaker connection (Database Name, User, Password,
-   DSN). Nothing about the Supabase/`oci` side is user-editable.
+   DSN), plus (as of the activation-gate work, 2026-09-11) a **Registration
+   Key** that unlocks the Supabase/`oci` side — see "Secrets" below. Nothing
+   about `oci`'s host/user/schema themselves is user-editable.
 2. **Create / Update ODBC DSN** — writes the Windows ODBC DSN directly via
    the registry, so the admin never opens ODBC Data Source Administrator.
 3. **Test FileMaker Connection** — runs in an isolated subprocess
    (`workers/fmp_test_worker.py`), not in-process — FileMaker's ODBC driver
    is known-fragile and can crash hard enough to take a naive caller down
    with it (confirmed live).
-4. **Test Supabase Connection** — against a target baked into the build,
-   using a role scoped to exactly what the sync needs (see
-   `create_agent_role.sql`), not the `filemaker_sync` migration superuser.
+4. **Test Supabase Connection** — resolves the real password via the
+   registration key first (see "Secrets"), using a role scoped to exactly
+   what the sync needs (see `create_agent_role.sql`), not the
+   `filemaker_sync` migration superuser.
 5. **Check Sync** — dry-run scan/diff, shows what *would* change, touches
    nothing.
 6. **Sync** — the real delta sync (extract the delta, load, verify, advance
@@ -73,11 +76,14 @@ is a separate, much bigger piece of work; this is not that.
   `worker_python()` — the bundled runtime when frozen, whatever's already
   running this when not. See its own module docstring for why a frozen exe
   can't just use `sys.executable` directly (it isn't a general interpreter).
-- `src/local_config.py` — the only thing the admin configures, stored in
+- `src/local_config.py` — what the admin configures on this install: the
+  FileMaker connection, plus a registration key (see "Secrets"). Stored in
   `%LOCALAPPDATA%\PicalocoAgent\config.json`.
-- `src/target_config.py` — the hardcoded `oci` side: DB password AND the
-  Storage `service_role` key (needed for Upload Images). Neither is ever a
-  literal in source — see the file's docstring and "Secrets" below.
+- `src/target_config.py` — the hardcoded `oci` side: host/user/schema are
+  literals, but the DB password is resolved dynamically via the
+  registration key (never a literal in source), and the Storage
+  `service_role` key is still resolved the old build-time way for now —
+  see the file's own docstring and "Secrets" below for the full split.
 - `create_agent_role.sql` — run once against live `oci` to create the scoped
   `picaloco_agent` Postgres role this app authenticates as. Owns exactly the
   5 `rat_migration` staging tables it drops/recreates; plain DML (no DELETE,
@@ -96,22 +102,42 @@ is a separate, much bigger piece of work; this is not that.
 
 ## Secrets
 
-`target_config.py` resolves two secrets, same mechanism for both (in order):
-a local, gitignored `src/_secret.py` (`PICALOCO_AGENT_DB_PWD = "..."` /
-`PICALOCO_AGENT_SERVICE_KEY = "..."`), or the matching environment variable
-(loaded from a local gitignored `.env` via `python-dotenv` if present).
-Neither ever gets committed. This is how the "hardcoded" requirement is
-satisfied without repeating `filemaker_sync`'s one password-leaked-in-a-commit
-incident: the secret only ever exists on the machine doing the release build,
-baked into the distributed `.exe` at that point, never in git history.
+**DB password (2026-09-11, the activation gate) — no longer baked into the
+`.exe` at all.** The admin enters a **registration key** in the GUI, which
+gets POSTed to `picaloco_web`'s `api/agent-auth.ts` (a small Vercel
+serverless function backed by a Postgres table, `rat_migration.
+agent_licenses`, that the admin controls directly). If the key is valid
+and not revoked, that function returns the real password; `target_config.
+ensure_password()` caches it in memory for the rest of that run. Revoking
+a key is one `UPDATE`, no new release needed — this is *why* this exists:
+it's what makes the installer safe to hand out via a plain weblink instead
+of a gated download (see `picaloco_web/DEVOPS.md` §11 for the full design
+and setup). If no registration key is configured at all, it falls back to
+the OLD mechanism below — kept ONLY for local dev convenience; a real
+distributed `.exe` built after this change simply won't have `_secret.py`,
+so that path is naturally inert there.
 
-**`PICALOCO_AGENT_SERVICE_KEY` is a materially bigger risk than the DB
-password** — Supabase's `service_role` key bypasses RLS across the entire
-database and Storage, not just images, and there's no narrower "Storage-only"
-credential available in this project today. Baked in anyway because
-`upload_images_oci.py` (vendored unmodified) already requires it — flagged
-here deliberately as the first thing to revisit if this app's risk posture
-is ever formally reviewed.
+**Storage `service_role` key — unchanged, still the old build-time
+mechanism.** `target_config.py` resolves it the same way the DB password
+used to be resolved: a local, gitignored `src/_secret.py`
+(`PICALOCO_AGENT_SERVICE_KEY = "..."`), or the matching environment
+variable (loaded from a local gitignored `.env` via `python-dotenv` if
+present). Neither ever gets committed — the secret only ever exists on the
+machine doing the release build, baked into the distributed `.exe` at that
+point, never in git history.
+
+**This key is a materially bigger risk than the DB password ever was** —
+Supabase's `service_role` key bypasses RLS across the entire database and
+Storage, not just images, and there's no narrower "Storage-only" credential
+available in this project today. It's still baked in because
+`upload_images_oci.py` (vendored unmodified) already requires it, and doing
+the same relay trick for Storage that the DB password just got means a
+*second* server-side function (the agent sends its registration key + the
+image bytes, the function does the actual upload using a
+service_role key it holds itself, never handed to this app at all) — a
+real, separate piece of work, not yet built. This is the next thing to do
+if this app's risk posture gets revisited — see `picaloco_web/DEVOPS.md`
+§11's own "not yet done" note.
 
 ## Status
 
@@ -141,3 +167,10 @@ Outstanding:
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.
+5. **Activation gate live-tested (2026-09-11)** for the DB password — real
+   round-trip against the deployed `api/agent-auth.ts`, a bogus key
+   correctly rejected, the dev fallback correctly activating with no key
+   set. Not yet exercised through the actual built `.exe` (module-level
+   testing only, same caveat as the rest of this list) — worth one real
+   click-through once repackaged (item 2). The Storage `service_role`
+   relay described in "Secrets" is real, separate, not-yet-started work.
