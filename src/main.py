@@ -55,6 +55,7 @@ class App(tk.Tk):
         self._build_ui()
         self._load_config_into_form()
         self._refresh_odbc_status()
+        self._refresh_registration_gate()
 
     # ------------------------------------------------------------ menu bar
     def _build_menu(self):
@@ -66,7 +67,42 @@ class App(tk.Tk):
         tools_menu.add_command(label="Clear Local Image Cache...", command=self._clear_image_cache)
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="Registration...", command=self._show_registration_dialog)
+        help_menu.add_separator()
         help_menu.add_command(label="About", command=self._show_about)
+
+    def _show_registration_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Registration")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="Registration Key:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        entry = ttk.Entry(frame, textvariable=self.registration_key_var, width=40)
+        entry.grid(row=0, column=1, sticky="w")
+
+        status = ttk.Label(frame, text="", foreground=AMBER, wraplength=340, justify="left")
+        status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        hint = ("The registration key you were given for this install -- unlocks the "
+                "Supabase/oci connection needed for Sync and Upload Images. Ask whoever "
+                "set this up if you don't have one.")
+        ttk.Label(frame, text=hint, wraplength=340, foreground=GREY, justify="left").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        btn_row = ttk.Frame(frame)
+        btn_row.grid(row=3, column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(btn_row, text="Save Key",
+                   command=lambda: self._save_registration_key(status)).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_row, text="Close", command=dlg.destroy).pack(side="left")
+
+        if target_config.has_credential_source():
+            status.configure(text="A key is already saved for this install.", foreground=GREY)
+        entry.focus_set()
 
     def _open_export_folder(self):
         # Where the image cache AND any rejects_*.xlsx report land --
@@ -201,23 +237,10 @@ class App(tk.Tk):
         ttk.Button(details, text="Save", command=self._save_config).grid(
             row=4, column=0, columnspan=3, pady=(8, 0))
 
-        ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
-
-        activation = ttk.LabelFrame(parent, text="Activation", padding=8)
-        activation.pack(fill="x")
+        # Registration key lives in its own Help -> Registration... dialog, not here --
+        # it's a one-time, set-and-forget value, not something that needs permanent
+        # screen real estate on the tab the admin looks at every time.
         self.registration_key_var = tk.StringVar()
-        reg_entry = ttk.Entry(activation, textvariable=self.registration_key_var, width=40)
-        reg_entry.grid(row=0, column=0, sticky="w", pady=2, padx=(0, 14))
-        reg_info = ttk.Label(activation, text="ⓘ", foreground="#2563eb", cursor="question_arrow")
-        reg_info.grid(row=0, column=1, sticky="w")
-        reg_hint = ("The registration key you were given for this install -- unlocks the "
-                     "Supabase/oci connection. Ask whoever set this up if you don't have one.")
-        Tooltip(reg_info, reg_hint)
-        Tooltip(reg_entry, reg_hint)
-        ttk.Button(activation, text="Save Key", command=self._save_registration_key).grid(
-            row=0, column=2, padx=(8, 0))
-        self.credential_status = ttk.Label(activation, text="", foreground=AMBER)
-        self.credential_status.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
 
@@ -252,8 +275,6 @@ class App(tk.Tk):
         self.overall_status.pack(pady=(8, 0))
         self.overall_status.bind("<Button-1>", lambda e: self._show_status_details())
 
-        self._refresh_credential_status()
-
     def _make_node(self, parent, label, command, col):
         btn = ttk.Button(parent, text=label, command=command, width=14)
         btn.grid(row=1, column=col)
@@ -274,32 +295,42 @@ class App(tk.Tk):
         self.dsn_var.set(cfg["fmp_dsn"] or DSN_NAME)
         self.registration_key_var.set(cfg.get("registration_key", ""))
 
-    def _refresh_credential_status(self):
+    def _refresh_registration_gate(self):
         """Sync, no network call -- see target_config.has_credential_source()'s
-        own docstring for why this is a hint, not a real validity check."""
-        if target_config.has_credential_source():
-            self.credential_status.configure(text="")
-        else:
-            self.credential_status.configure(
-                text="⚠ No registration key set, and no target password baked into this build",
-                foreground=AMBER)
+        own docstring for why this is a hint (something IS configured), not a
+        real validity check (a saved-but-revoked key still passes this). Real
+        validation happens when Sync/Upload Images/Test Supabase Connection
+        actually run, via ensure_password(). Enables/disables Sync and Upload
+        Images specifically -- Check Sync is left clickable even when
+        unregistered, since it's read-only and will just fail informatively,
+        same as any other precondition this app doesn't preemptively block."""
+        state = "normal" if target_config.has_credential_source() else "disabled"
+        self.sync_btn.configure(state=state)
+        self.upload_btn.configure(state=state)
 
-    def _save_registration_key(self):
+    def _registration_required_hint(self):
+        if target_config.has_credential_source():
+            return ""
+        return "Registration key required -- set one via Help → Registration..."
+
+    def _save_registration_key(self, status_label: ttk.Label):
         key = self.registration_key_var.get().strip()
         local_config.save_registration_key(key)
+        self._refresh_registration_gate()
         if not key:
-            self._refresh_credential_status()
+            status_label.configure(text="Key cleared.", foreground=GREY)
             return
-        self.credential_status.configure(text="Checking key...", foreground=GREY)
+        status_label.configure(text="Checking key...", foreground=GREY)
 
         def worker():
             ok, detail = target_config.ensure_password(force=True)
 
             def update():
                 if ok:
-                    self.credential_status.configure(text="✓ Key accepted", foreground=GREEN)
+                    status_label.configure(text="✓ Key accepted.", foreground=GREEN)
                 else:
-                    self.credential_status.configure(text=f"⚠ {detail}", foreground=RED)
+                    status_label.configure(text=f"⚠ {detail}", foreground=RED)
+                self._refresh_registration_gate()
             self.after(0, update)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -320,11 +351,14 @@ class App(tk.Tk):
         self.upload_btn = ttk.Button(btn_row, text="Upload Images", width=18,
                                       command=self._run_upload_images)
         self.upload_btn.grid(row=0, column=2, padx=8)
-        Tooltip(self.upload_btn, "Checks what's actually missing from storage (a quick database "
-                                  "check, not a full FileMaker scan), then pulls and uploads only "
-                                  "those photos. Run Sync first so the catalog itself is up to "
-                                  "date.\n\nUsually fast -- only slow the first time, or after a "
-                                  "large backlog builds up.")
+        Tooltip(self.sync_btn, self._registration_required_hint)
+        Tooltip(self.upload_btn, lambda: (
+            self._registration_required_hint()
+            or "Checks what's actually missing from storage (a quick database "
+               "check, not a full FileMaker scan), then pulls and uploads only "
+               "those photos. Run Sync first so the catalog itself is up to "
+               "date.\n\nUsually fast -- only slow the first time, or after a "
+               "large backlog builds up."))
         self._action_buttons = (self.check_btn, self.sync_btn, self.upload_btn)
 
         self.action_status = ttk.Label(actions, text="Idle", foreground=GREY)
@@ -362,6 +396,10 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for b in self._action_buttons:
             b.configure(state=state)
+        if not busy:
+            # The blanket "normal" above would otherwise re-enable Sync/Upload
+            # Images even when unregistered -- re-apply the real gate on top.
+            self._refresh_registration_gate()
         self._refresh_tab_labels()
 
     def _refresh_tab_labels(self):
