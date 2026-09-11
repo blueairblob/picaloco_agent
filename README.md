@@ -5,9 +5,14 @@ FileMaker Pro desktop. Not a rewrite of `filemaker_sync` — it wraps its
 scripts, unmodified, behind a small window with seven actions:
 
 1. **Set/Config** — the FileMaker connection (Database Name, User, Password,
-   DSN), plus (as of the activation-gate work, 2026-09-11) a **Registration
-   Key** that unlocks the Supabase/`oci` side — see "Secrets" below. Nothing
-   about `oci`'s host/user/schema themselves is user-editable.
+   DSN). Nothing about `oci`'s host/user/schema themselves is user-editable.
+   The **Registration Key** that unlocks the Supabase/`oci` side (see
+   "Secrets" below) lives in its own `Help → Registration...` dialog, not
+   here — a one-time, set-and-forget value that doesn't need permanent
+   space on the tab the admin looks at every time. Until one's set (and no
+   local dev fallback is present), `Sync`/`Upload Images` show as disabled
+   with a tooltip explaining why; `Check Sync` stays clickable regardless
+   since it's read-only and just fails informatively without one.
 2. **Create / Update ODBC DSN** — writes the Windows ODBC DSN directly via
    the registry, so the admin never opens ODBC Data Source Administrator.
 3. **Test FileMaker Connection** — runs in an isolated subprocess
@@ -103,8 +108,9 @@ is a separate, much bigger piece of work; this is not that.
 ## Secrets
 
 **DB password (2026-09-11, the activation gate) — no longer baked into the
-`.exe` at all.** The admin enters a **registration key** in the GUI, which
-gets POSTed to `picaloco_web`'s `api/agent-auth.ts` (a small Vercel
+`.exe` at all.** The admin enters a **registration key** via `Help →
+Registration...`, which gets POSTed to `picaloco_web`'s `api/agent-auth.ts`
+(a small Vercel
 serverless function backed by a Postgres table, `rat_migration.
 agent_licenses`, that the admin controls directly). If the key is valid
 and not revoked, that function returns the real password; `target_config.
