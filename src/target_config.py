@@ -1,44 +1,64 @@
 """
-target_config.py — the Supabase/oci side, hardcoded by design (the admin never
-sees or edits this). Everything here is non-secret EXCEPT the password, which
-is deliberately never a literal in this file (see below) so it can never end
-up committed to source control — CLAUDE.md's "no secrets in commits" rule in
-the sibling filemaker_sync repo exists because a DB password leaked into a
-commit once and had to be rotated. Don't repeat that here.
+target_config.py — the Supabase/oci side. Host/user/schema are hardcoded by
+design (the admin never sees or edits them) -- only the DB password is
+resolved dynamically, and no longer baked into the distributed .exe at all.
 
-Password resolution, in order:
-  1. A local, gitignored `_secret.py` (PICALOCO_AGENT_DB_PWD = "...") — this is
-     how build_exe.py bakes the real password into the distributed .exe. It
-     only ever exists on the machine doing the build, never in git.
-  2. The PICALOCO_AGENT_DB_PWD environment variable, loaded from a local
-     gitignored `.env` (repo root) via python-dotenv if present — for local
-     dev/testing without needing _secret.py at all. A real (already-exported)
-     environment variable works too, .env or not.
-  3. Empty string — Test Supabase Connection will fail loudly and say why,
-     rather than silently misbehaving.
+ACTIVATION GATE (2026-09-11) -- password resolution, in order:
+  1. A registration key configured in local_config (the admin enters this
+     once via the GUI's Activation section) gets exchanged for the real
+     password by POSTing to picaloco_web's api/agent-auth.ts -- a small
+     Vercel serverless function backed by a Postgres table
+     (rat_migration.agent_licenses) the admin controls directly. Revoking a
+     key (one UPDATE, no redeploy) cuts off that install immediately. This
+     is the real mechanism for any actual distributed install: the .exe
+     ships inert, with no secret in it at all, safe to hand out via a plain
+     weblink instead of a gated download. Full design/build history:
+     picaloco_web/DEVOPS.md §11.
+  2. No registration key configured at all: fall back to the OLD build-time
+     mechanism -- a local, gitignored `_secret.py`
+     (PICALOCO_AGENT_DB_PWD = "...") or the PICALOCO_AGENT_DB_PWD
+     environment variable (loaded from a local gitignored `.env` via
+     python-dotenv if present). Kept ONLY for local development convenience
+     -- running from source without needing a live registration key. A real
+     distributed .exe built after this change won't have _secret.py at all,
+     so this path is naturally inert there; nothing to remember to strip out.
 
-IMPORTANT: this must be a role scoped down to exactly what the sync pipeline
-needs (rat_migration.* + rat.* read/write, nothing else, no DDL) — NOT the
-migration superuser (postgres.default) filemaker_sync itself uses. This app
-ships to a remote desktop outside continuous control; a scoped role keeps a
-worst-case leak contained. See ../create_agent_role.sql for the exact
-CREATE ROLE / GRANT statements — that SQL has to be run by a human against
-live oci (DDL/GRANT gets auto-blocked for Claude), not generated here.
+If a registration key IS configured but the exchange fails (revoked, bad
+key, network error), that's a hard failure -- deliberately no silent
+fallback to a baked secret, since that would defeat the entire point of a
+revocable key.
 
-SERVICE_KEY (Storage upload, for the Upload Images action) is a materially
-BIGGER risk than the scoped DB role above: Supabase's service_role key
-bypasses RLS across the ENTIRE database and Storage, not just images -- there
-is no narrower "Storage-only" credential in this project today. Baked in
-here anyway, same build-time mechanism as the DB password, because
-upload_images_oci.py (vendored unmodified) already requires it and building
-a properly scoped alternative (a custom Storage RLS policy + a dedicated
-JWT-issuing mechanism) is real, separate work, not something to improvise
-silently. Flagged here deliberately -- if this app's risk posture ever gets
-formally reviewed, this is the item to revisit first.
+TARGET['pwd'] starts empty and is populated by ensure_password(), not at
+import time -- resolving it can now mean a network call, which shouldn't
+happen as a side effect of merely importing this module. Call
+ensure_password() before anything that reads TARGET['pwd']; has_password()
+alone only reflects whatever's already cached, it never triggers a fetch.
+
+SERVICE_KEY (Storage upload, for the Upload Images action) is UNCHANGED
+for now -- still resolved the old (baked-secret) way, still a materially
+BIGGER risk than the DB password above: Supabase's service_role key
+bypasses RLS across the ENTIRE database and Storage, not just images.
+Relaying Storage uploads through a second server-side function (so this
+app never holds that key at all, the same way the DB password no longer
+does) is a separate, not-yet-built piece -- see picaloco_web/DEVOPS.md §11.
+
+IMPORTANT: the DB role behind all this must stay scoped down to exactly
+what the sync pipeline needs (rat_migration.* + rat.* read/write, nothing
+else, no DDL) -- NOT the migration superuser (postgres.default)
+filemaker_sync itself uses. This app ships to a remote desktop outside
+continuous control; a scoped role keeps a worst-case leak contained. See
+../create_agent_role.sql for the exact CREATE ROLE / GRANT statements --
+that SQL has to be run by a human against live oci (DDL/GRANT gets
+auto-blocked for Claude), not generated here.
 """
 from __future__ import annotations
+import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+import local_config
 
 try:
     from dotenv import load_dotenv
@@ -56,6 +76,8 @@ try:
 except ImportError:
     _BAKED_SERVICE_KEY = None
 
+ACTIVATION_URL = "https://picaloco-web.vercel.app/api/agent-auth"
+
 TARGET = {
     "host": "huey.taila2eeb2.ts.net",
     "port": "5432",
@@ -67,12 +89,79 @@ TARGET = {
     "user": "picaloco_agent.default",
     "mig_schema": "rat_migration",
     "tgt_schema": "rat",
-    "pwd": _BAKED_PWD or os.environ.get("PICALOCO_AGENT_DB_PWD", ""),
+    "pwd": "",  # populated by ensure_password() -- see module docstring
     "service_key": _BAKED_SERVICE_KEY or os.environ.get("PICALOCO_AGENT_SERVICE_KEY", ""),
 }
 
 
+def _dev_fallback_pwd() -> str:
+    return _BAKED_PWD or os.environ.get("PICALOCO_AGENT_DB_PWD", "")
+
+
+def has_credential_source() -> bool:
+    """Synchronous, no network call -- true if there's SOME way to get a
+    password (a configured registration key, or the local dev fallback),
+    without actually fetching/validating it. For a startup hint, not a
+    real check -- a configured key can still turn out to be revoked."""
+    key = local_config.load().get("registration_key", "").strip()
+    return bool(key) or bool(_dev_fallback_pwd())
+
+
+def _fetch_password_via_registration(key: str) -> tuple[str | None, str | None]:
+    """POSTs to picaloco_web's activation gate. Returns (password, error) --
+    exactly one is None."""
+    try:
+        req = urllib.request.Request(
+            ACTIVATION_URL,
+            data=json.dumps({"key": key}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        pwd = body.get("password")
+        if not pwd:
+            return None, "Activation server returned no password"
+        return pwd, None
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+            msg = body.get("error", str(e))
+        except Exception:
+            msg = str(e)
+        return None, f"Registration key rejected: {msg}"
+    except Exception as e:
+        return None, f"Could not reach activation server: {e}"
+
+
+def ensure_password(force: bool = False) -> tuple[bool, str]:
+    """Populates TARGET['pwd'], caching it in memory for the rest of this
+    run unless force=True. Returns (ok, detail) -- detail is an error
+    message on failure, empty on success. Call this (not has_password())
+    before anything that needs TARGET['pwd'] -- resolution can involve a
+    network call now, so do this off the GUI thread."""
+    if TARGET["pwd"] and not force:
+        return True, ""
+
+    key = local_config.load().get("registration_key", "").strip()
+    if key:
+        pwd, err = _fetch_password_via_registration(key)
+        if pwd:
+            TARGET["pwd"] = pwd
+            return True, ""
+        return False, err or "Unknown activation error"
+
+    fallback = _dev_fallback_pwd()
+    if fallback:
+        TARGET["pwd"] = fallback
+        return True, ""
+
+    return False, "No registration key configured, and no local dev fallback available"
+
+
 def has_password() -> bool:
+    """True if a password is already cached. Does NOT trigger a fetch --
+    call ensure_password() first if the fetch itself needs to happen."""
     return bool(TARGET["pwd"])
 
 

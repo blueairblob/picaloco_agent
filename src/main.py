@@ -26,8 +26,9 @@ import local_config
 import connections
 import sync_runner
 import odbc_setup
+import target_config
 from local_config import DSN_NAME
-from target_config import TARGET, has_password, has_service_key
+from target_config import has_service_key
 from tooltip import Tooltip
 from version import __version__
 
@@ -202,6 +203,24 @@ class App(tk.Tk):
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
 
+        activation = ttk.LabelFrame(parent, text="Activation", padding=8)
+        activation.pack(fill="x")
+        self.registration_key_var = tk.StringVar()
+        reg_entry = ttk.Entry(activation, textvariable=self.registration_key_var, width=40)
+        reg_entry.grid(row=0, column=0, sticky="w", pady=2, padx=(0, 14))
+        reg_info = ttk.Label(activation, text="ⓘ", foreground="#2563eb", cursor="question_arrow")
+        reg_info.grid(row=0, column=1, sticky="w")
+        reg_hint = ("The registration key you were given for this install -- unlocks the "
+                     "Supabase/oci connection. Ask whoever set this up if you don't have one.")
+        Tooltip(reg_info, reg_hint)
+        Tooltip(reg_entry, reg_hint)
+        ttk.Button(activation, text="Save Key", command=self._save_registration_key).grid(
+            row=0, column=2, padx=(8, 0))
+        self.credential_status = ttk.Label(activation, text="", foreground=AMBER)
+        self.credential_status.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=8)
+
         test_frame = ttk.LabelFrame(parent, text="Test Connections", padding=8)
         test_frame.pack(fill="x")
 
@@ -233,9 +252,7 @@ class App(tk.Tk):
         self.overall_status.pack(pady=(8, 0))
         self.overall_status.bind("<Button-1>", lambda e: self._show_status_details())
 
-        if not has_password():
-            ttk.Label(test_frame, text="⚠ No target password baked into this build",
-                      foreground=AMBER).pack(pady=(4, 0))
+        self._refresh_credential_status()
 
     def _make_node(self, parent, label, command, col):
         btn = ttk.Button(parent, text=label, command=command, width=14)
@@ -255,6 +272,37 @@ class App(tk.Tk):
         self.user_var.set(cfg["fmp_user"])
         self.pwd_var.set(cfg["fmp_pwd"])
         self.dsn_var.set(cfg["fmp_dsn"] or DSN_NAME)
+        self.registration_key_var.set(cfg.get("registration_key", ""))
+
+    def _refresh_credential_status(self):
+        """Sync, no network call -- see target_config.has_credential_source()'s
+        own docstring for why this is a hint, not a real validity check."""
+        if target_config.has_credential_source():
+            self.credential_status.configure(text="")
+        else:
+            self.credential_status.configure(
+                text="⚠ No registration key set, and no target password baked into this build",
+                foreground=AMBER)
+
+    def _save_registration_key(self):
+        key = self.registration_key_var.get().strip()
+        local_config.save_registration_key(key)
+        if not key:
+            self._refresh_credential_status()
+            return
+        self.credential_status.configure(text="Checking key...", foreground=GREY)
+
+        def worker():
+            ok, detail = target_config.ensure_password(force=True)
+
+            def update():
+                if ok:
+                    self.credential_status.configure(text="✓ Key accepted", foreground=GREEN)
+                else:
+                    self.credential_status.configure(text=f"⚠ {detail}", foreground=RED)
+            self.after(0, update)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # --------------------------------------------------------- action tab
     def _build_action_tab(self, parent):
@@ -459,9 +507,6 @@ class App(tk.Tk):
         if not local_config.is_configured() or not self.database_var.get().strip():
             messagebox.showwarning("Not configured", "Set and save your FileMaker details first.")
             return
-        if not has_password():
-            messagebox.showerror("Not configured", "This build has no Supabase target password baked in — contact support.")
-            return
 
         self._set_busy(True)
         self.progress.pack(fill="x", pady=(6, 0))
@@ -477,6 +522,16 @@ class App(tk.Tk):
 
         def worker():
             try:
+                # Resolving the target password can mean a network call now
+                # (the activation gate) -- do it here, off the GUI thread,
+                # not as a synchronous pre-flight check before this thread
+                # even starts.
+                ok, detail = target_config.ensure_password()
+                if not ok:
+                    self._log(f"ERROR: {detail}")
+                    self.after(0, lambda: self.action_status.configure(
+                        text=f"✗ {label} failed — {detail}", foreground=RED))
+                    return
                 code = run_fn(capture)
                 self._log(f"--- finished (exit {code}) ---")
                 if code == 0:

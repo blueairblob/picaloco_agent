@@ -12,6 +12,7 @@ clicking Test crashed the entire GUI when this ran in-process.
 """
 from __future__ import annotations
 import subprocess
+import target_config
 from target_config import TARGET
 from paths import app_dir
 from sync_runner import worker_python
@@ -51,8 +52,9 @@ def test_target() -> tuple[bool, str]:
     except ImportError:
         return False, "psycopg2 is not installed"
 
-    if not TARGET["pwd"]:
-        return False, "No target password configured (see target_config.py / _secret.py)"
+    ok, detail = target_config.ensure_password()
+    if not ok:
+        return False, detail
 
     try:
         cnxn = psycopg2.connect(

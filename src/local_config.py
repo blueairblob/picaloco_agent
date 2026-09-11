@@ -1,9 +1,14 @@
 """
-local_config.py — the ONLY thing the volunteer/admin ever configures: the
-FileMaker side. Stored in %LOCALAPPDATA%\\PicalocoAgent\\config.json (falls
-back to a local ./local_data/ folder off-Windows, for dev/testing under WSL).
+local_config.py — what the volunteer/admin configures on this specific
+install: the FileMaker side, plus (as of the activation-gate work,
+2026-09-11) a registration key. Stored in
+%LOCALAPPDATA%\\PicalocoAgent\\config.json (falls back to a local
+./local_data/ folder off-Windows, for dev/testing under WSL).
 
-The Supabase/oci side is intentionally NOT here — see target_config.py.
+The Supabase/oci side's non-secret details (host/user/schema) are still
+hardcoded in target_config.py, not here -- only the registration key that
+unlocks the real password lives in this file. See target_config.py's own
+docstring for the full activation-gate design.
 """
 from __future__ import annotations
 import json
@@ -39,6 +44,7 @@ DEFAULTS = {
     "fmp_user": "train",
     "fmp_pwd": "",
     "fmp_database": "RATcatalogue",  # the FileMaker file name -- ODBC DSN's "Database" setting
+    "registration_key": "",  # exchanged for the real DB password -- see target_config.py
 }
 
 
@@ -55,9 +61,23 @@ def load() -> dict:
     return merged
 
 
-def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str, fmp_database: str = "") -> None:
-    data = {"fmp_dsn": fmp_dsn, "fmp_user": fmp_user, "fmp_pwd": fmp_pwd, "fmp_database": fmp_database}
+def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str, fmp_database: str = "",
+         registration_key: str | None = None) -> None:
+    # registration_key defaults to whatever's already saved, not "" -- the FileMaker "Save" button
+    # and the Activation "Save Key" button are separate actions in the GUI; neither should silently
+    # blank out the other's value.
+    if registration_key is None:
+        registration_key = load().get("registration_key", "")
+    data = {
+        "fmp_dsn": fmp_dsn, "fmp_user": fmp_user, "fmp_pwd": fmp_pwd, "fmp_database": fmp_database,
+        "registration_key": registration_key,
+    }
     config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def save_registration_key(registration_key: str) -> None:
+    cfg = load()
+    save(cfg["fmp_dsn"], cfg["fmp_user"], cfg["fmp_pwd"], cfg["fmp_database"], registration_key)
 
 
 def is_configured() -> bool:
