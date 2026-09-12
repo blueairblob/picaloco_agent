@@ -85,10 +85,10 @@ is a separate, much bigger piece of work; this is not that.
   FileMaker connection, plus a registration key (see "Secrets"). Stored in
   `%LOCALAPPDATA%\PicalocoAgent\config.json`.
 - `src/target_config.py` — the hardcoded `oci` side: host/user/schema are
-  literals, but the DB password is resolved dynamically via the
-  registration key (never a literal in source), and the Storage
-  `service_role` key is still resolved the old build-time way for now —
-  see the file's own docstring and "Secrets" below for the full split.
+  literals; both the DB password and Storage access are now resolved
+  dynamically via the registration key (never a literal in source),
+  falling back to the old build-time mechanism only for local dev
+  convenience — see the file's own docstring and "Secrets" below.
 - `create_agent_role.sql` — run once against live `oci` to create the scoped
   `picaloco_agent` Postgres role this app authenticates as. Owns exactly the
   5 `rat_migration` staging tables it drops/recreates; plain DML (no DELETE,
@@ -123,27 +123,24 @@ the OLD mechanism below — kept ONLY for local dev convenience; a real
 distributed `.exe` built after this change simply won't have `_secret.py`,
 so that path is naturally inert there.
 
-**Storage `service_role` key — unchanged, still the old build-time
-mechanism.** `target_config.py` resolves it the same way the DB password
-used to be resolved: a local, gitignored `src/_secret.py`
-(`PICALOCO_AGENT_SERVICE_KEY = "..."`), or the matching environment
-variable (loaded from a local gitignored `.env` via `python-dotenv` if
-present). Neither ever gets committed — the secret only ever exists on the
-machine doing the release build, baked into the distributed `.exe` at that
-point, never in git history.
-
-**This key is a materially bigger risk than the DB password ever was** —
-Supabase's `service_role` key bypasses RLS across the entire database and
-Storage, not just images, and there's no narrower "Storage-only" credential
-available in this project today. It's still baked in because
-`upload_images_oci.py` (vendored unmodified) already requires it, and doing
-the same relay trick for Storage that the DB password just got means a
-*second* server-side function (the agent sends its registration key + the
-image bytes, the function does the actual upload using a
-service_role key it holds itself, never handed to this app at all) — a
-real, separate piece of work, not yet built. This is the next thing to do
-if this app's risk posture gets revisited — see `picaloco_web/DEVOPS.md`
-§11's own "not yet done" note.
+**Storage `service_role` key (2026-09-12) — now relayed the same way as the
+DB password, not baked in.** `upload_images_oci.py` (vendored, gained an
+opt-in `--registration-key` mode) routes every Storage call through
+`picaloco_web`'s `api/agent-storage-upload.ts`/`agent-storage-list.ts`
+instead of talking to Storage directly; `sync_runner.py` passes the same
+registration key through as `RAT_AGENT_REGISTRATION_KEY`.
+`target_config.has_storage_access()` gates the Upload Images button on
+this (replacing the old `has_service_key()`, which previously blocked
+Upload Images entirely on any real distributed install regardless of
+registration key — the actual gap this closes). **This key was always a
+materially bigger risk than the DB password** — Supabase's `service_role`
+key bypasses RLS across the entire database and Storage, not just images,
+and there's no narrower "Storage-only" credential available in this
+project — so closing it mattered more than the DB password did. The old
+build-time mechanism (`src/_secret.py`'s `PICALOCO_AGENT_SERVICE_KEY`, or
+the matching env var) still works, but ONLY as a local-dev fallback when no
+registration key is configured, mirroring the DB password's own fallback —
+see `picaloco_web/DEVOPS.md` §11 for the full design.
 
 ## Status
 
@@ -181,5 +178,10 @@ Outstanding:
    to get there — see `devlog/worksheet.md` Session 19 and
    `picaloco_web/DEVOPS.md` §11 for the full trace (wrong Postgres schema,
    missing `service_role` grants, a stale placeholder password, a
-   role/config password mismatch). The Storage `service_role` relay
-   described in "Secrets" is real, separate, not-yet-started work.
+   role/config password mismatch).
+6. **Storage `service_role` relay built (2026-09-12), not yet live-tested**
+   — the code (both `picaloco_web`'s two new relay endpoints and
+   `upload_images_oci.py`'s `--registration-key` mode) type-checks/lints/
+   builds cleanly and is committed, but hasn't yet been run end-to-end
+   against a real registration key the way the DB password half was in
+   item 5. That's the next thing to confirm live.
