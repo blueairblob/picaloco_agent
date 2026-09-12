@@ -173,10 +173,13 @@ Outstanding:
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.
-5. **Activation gate live-tested (2026-09-11)** for the DB password — real
-   round-trip against the deployed `api/agent-auth.ts`, a bogus key
-   correctly rejected, the dev fallback correctly activating with no key
-   set. Not yet exercised through the actual built `.exe` (module-level
-   testing only, same caveat as the rest of this list) — worth one real
-   click-through once repackaged (item 2). The Storage `service_role`
-   relay described in "Secrets" is real, separate, not-yet-started work.
+5. **Activation gate live-tested end-to-end (2026-09-11/12), including a
+   real click-through of the actual running GUI** (`C:\Python313\python.exe
+   .\src\main.py`, not just module-level calls) — registration key entered
+   and accepted, `Sync`/`Upload Images` correctly went from disabled to
+   enabled, `Test Supabase Connection` went green. Took real live debugging
+   to get there — see `devlog/worksheet.md` Session 19 and
+   `picaloco_web/DEVOPS.md` §11 for the full trace (wrong Postgres schema,
+   missing `service_role` grants, a stale placeholder password, a
+   role/config password mismatch). The Storage `service_role` relay
+   described in "Secrets" is real, separate, not-yet-started work.
