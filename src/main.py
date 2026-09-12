@@ -429,13 +429,40 @@ class App(tk.Tk):
         self._update_action_tab_state()
 
     def _show_status_details(self):
+        # A plain messagebox.showinfo() renders its text as a static, non-selectable
+        # label on some Tk builds -- no way to copy a real error message out (confirmed
+        # live, 2026-09-12: relaying a raw psycopg2 error by hand was the only option).
+        # A real Text widget + an explicit Copy button guarantees it works regardless
+        # of whether text-selection-on-a-disabled-widget behaves on this platform.
         lines = []
         for name, (ok, detail) in (("FileMaker Pro", self._fmp_state),
                                     ("ODBC", self._odbc_state),
                                     ("Supabase", self._target_state)):
             glyph = OK if ok is True else BAD if ok is False else UNKNOWN
             lines.append(f"{glyph} {name}: {detail}")
-        messagebox.showinfo("Connection details", "\n\n".join(lines))
+        text = "\n\n".join(lines)
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Connection details")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        body = tk.Text(frame, width=64, height=8, wrap="word")
+        body.insert("1.0", text)
+        body.configure(state="disabled")
+        body.pack(fill="both", expand=True)
+
+        def copy_all():
+            self.clipboard_clear()
+            self.clipboard_append(text)
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x", pady=(8, 0))
+        ttk.Button(btn_row, text="Copy to Clipboard", command=copy_all).pack(side="left")
+        ttk.Button(btn_row, text="Close", command=dlg.destroy).pack(side="right")
 
     # -------------------------------------------------------------- config
     def _save_config(self):
