@@ -1,0 +1,82 @@
+; installer.iss -- Inno Setup script for PicalocoAgent.
+;
+; Produces a single-file installer .exe from dist/PicalocoAgent/ (the folder
+; build_exe.py assembles: PicalocoAgent.exe + runtime/ + vendor/ + workers/).
+; Run build_exe.py FIRST -- this script only packages what's already there,
+; it doesn't invoke PyInstaller itself.
+;
+; Compile with the Inno Setup Compiler (ISCC.exe), either via its GUI or:
+;     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+; Output lands in dist\installer\PicalocoAgent-Setup-<version>.exe.
+;
+; Install scope is deliberately per-user, no admin rights required
+; (PrivilegesRequired=lowest): the app writes vendor\config.toml and logs\
+; next to its own exe on every run (see sync_runner.py), and the ODBC DSN it
+; creates is a User DSN under HKCU (see src/odbc_setup.py) -- there is
+; nothing here that needs, or should ask for, elevation on a volunteer's
+; machine. Default install dir is the per-user Programs folder, not
+; "Program Files" (which a non-admin account can't write to).
+;
+; AppVersion is set by hand below -- keep it in sync with src/version.py's
+; __version__ when bumping (no build-time link between the two; both are
+; small, rarely-changing, hand-edited values, same as elsewhere in this repo).
+
+#define MyAppName "Picaloco Agent"
+#define MyAppVersion "0.2.0"
+#define MyAppPublisher "RAT / picaloco"
+#define MyAppExeName "PicalocoAgent.exe"
+#define MySourceDir "dist\PicalocoAgent"
+
+[Setup]
+AppId={{8F2C6D5E-9B7A-4B2E-9C1D-2E6C9F3E7A11}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={localappdata}\Programs\PicalocoAgent
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+OutputDir=dist\installer
+OutputBaseFilename=PicalocoAgent-Setup-{#MyAppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesInstallIn64BitMode=x64compatible
+; No custom icon shipped yet (assets/ is empty) -- uses Inno's default.
+UninstallDisplayIcon={app}\{#MyAppExeName}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+
+[Files]
+; Ship the exe, the portable runtime, and the vendored scripts/workers as-is.
+; config.toml/logs are NOT part of the source tree (build_exe.py doesn't
+; generate them) -- the app creates both fresh in {app} on first real run.
+Source: "{#MySourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\vendor\*"; DestDir: "{app}\vendor"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\workers\*"; DestDir: "{app}\workers"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Generated at runtime, not part of [Files] -- clean them up explicitly so
+; an uninstall doesn't leave a half-empty {app} folder behind. vendor/logs
+; is where the vendored scripts land their own ./logs (their subprocess cwd
+; is {app}\vendor -- see sync_runner.py's VENDOR_DIR). Deliberately NOT
+; touching %LOCALAPPDATA%\PicalocoAgent\config.json (local_config.py) --
+; that holds the admin's FileMaker connection + registration key, which
+; should survive an uninstall/reinstall (e.g. an upgrade), same reasoning as
+; any normal Windows app keeping its user settings.
+Type: filesandordirs; Name: "{app}\vendor\config.toml"
+Type: filesandordirs; Name: "{app}\vendor\logs"

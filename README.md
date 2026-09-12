@@ -161,12 +161,26 @@ Outstanding:
    as the only gap, finishing cleanly (exit 0) instead of the old always-red
    "failed" result.
 2. **Not yet repackaged** since the GUI redesign (tabs, ODBC setup, progress
-   indicator, Upload Images) and everything vendored since — `dist/
-   PicalocoAgent/` reflects an earlier version.
-3. **Inno Setup installer not yet built** — Inno Setup itself is installed
-   on the dev machine (`winget install JRSoftware.InnoSetup`), but no
-   `.iss` script has been written yet; `build_exe.py` currently stops at the
-   assembled `dist/PicalocoAgent/` folder.
+   indicator, Upload Images) and everything vendored since (including
+   `reject_log.py` and the Storage relay) — `dist/PicalocoAgent/` reflects
+   an earlier version. Needs a real Windows session:
+   `python.exe build_exe.py` from this repo's root.
+3. **Inno Setup script written (`installer.iss`), not yet compiled or run.**
+   Inno Setup itself is installed on the dev machine
+   (`winget install JRSoftware.InnoSetup`); `build_exe.py` still only
+   assembles `dist/PicalocoAgent/` (unchanged, deliberately — packaging the
+   folder into an installer is a separate step). `installer.iss` packages
+   that folder as-is: per-user install (`PrivilegesRequired=lowest`, default
+   dir `%LOCALAPPDATA%\Programs\PicalocoAgent`), no admin rights requested,
+   because nothing this app does needs them — the ODBC DSN it writes is a
+   User DSN under `HKCU` (`src/odbc_setup.py`) and `vendor/config.toml`/
+   `vendor/logs/` are written next to the exe on every run
+   (`sync_runner.py`). Compile with:
+   `"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss` — needs
+   `dist\PicalocoAgent\` to already exist (run `build_exe.py` first).
+   Output: `dist\installer\PicalocoAgent-Setup-<version>.exe`. Not yet run
+   even once — this needs a real Windows machine with Inno Setup installed;
+   nothing here has been test-installed on a clean machine yet.
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.
@@ -179,9 +193,12 @@ Outstanding:
    `picaloco_web/DEVOPS.md` §11 for the full trace (wrong Postgres schema,
    missing `service_role` grants, a stale placeholder password, a
    role/config password mismatch).
-6. **Storage `service_role` relay built (2026-09-12), not yet live-tested**
-   — the code (both `picaloco_web`'s two new relay endpoints and
-   `upload_images_oci.py`'s `--registration-key` mode) type-checks/lints/
-   builds cleanly and is committed, but hasn't yet been run end-to-end
-   against a real registration key the way the DB password half was in
-   item 5. That's the next thing to confirm live.
+6. **Storage `service_role` relay live-tested end-to-end (2026-09-12,
+   `filemaker_sync` Session 21)** — the same vendored `upload_images_oci.py`
+   `--registration-key` mode, run directly against real `oci`/Vercel: the
+   list relay paginated the full 141k-object bucket correctly, an upload
+   succeeded and was verified present in Storage, and a fresh backtick
+   `InvalidKeyError` case correctly landed in `rat_migration.reject_log` via
+   the relay path. Confirmed from `filemaker_sync`'s own CLI, not yet
+   through a click-through of this app's actual GUI — that's a smaller gap
+   than item 5's, since it's the identical vendored code path either way.
