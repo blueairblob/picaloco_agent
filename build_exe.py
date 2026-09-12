@@ -4,7 +4,8 @@ build_exe.py -- builds the distributable picaloco_agent.
 Two genuinely different things get bundled, for a reason (see
 src/sync_runner.py's module docstring for the full explanation):
 
-1. PyInstaller freezes src/main.py -- the GUI itself -- into PicalocoAgent.exe.
+1. PyInstaller freezes src/main.py -- the GUI itself -- into PicalocoAgent.exe
+   plus a sibling _internal/ folder (--onedir, not --onefile -- see below).
    It needs pyodbc/psycopg2/dotenv baked in (Test FileMaker/Test Supabase run
    in-process), but deliberately NOT pandas/sqlalchemy -- those are only used
    inside the vendored scripts, which never run inside this frozen exe at all.
@@ -24,6 +25,22 @@ pyinstaller installed (see requirements.txt):
 Expects build/runtime/ to already exist (see README for how it was built --
 not automated here since it's a one-time, rarely-changing setup, not
 something to redo on every build).
+
+--onedir, not --onefile (changed 2026-09-12): a real install (this dev
+machine, Norton) had the whole installed app vanish -- no folder, no
+uninstall registry entry, nothing -- after the wizard reported a normal
+completion. Most likely Norton auto-quarantining the unsigned exe post-
+install, not an Inno Setup failure. --onefile self-extracts to a %TEMP%
+staging dir and executes from there on every launch, which is exactly the
+"dropper" shape AV heuristics key on; --onedir ships the exe already
+sitting next to its own files (a bigger install footprint -- an
+_internal/ folder alongside the exe -- but no runtime self-extraction) and
+is the standard mitigation for this class of false positive. Not a
+guaranteed fix -- if Norton's detection turns out to be a generic
+"unsigned executable" signature rather than the self-extraction behaviour
+specifically, this alone won't clear it; check Norton's own
+History/Quarantine for the actual detection name before assuming this
+closes the issue.
 """
 import PyInstaller.__main__
 import shutil
@@ -43,7 +60,7 @@ def build_gui_exe():
     args = [
         str(REPO_ROOT / "src" / "main.py"),
         "--name=PicalocoAgent",
-        "--onefile",
+        "--onedir",
         "--windowed",
         "--paths", str(REPO_ROOT / "src"),
         "--hidden-import=pyodbc",
@@ -60,15 +77,19 @@ def build_gui_exe():
 
 
 def assemble_dist():
-    """Lay out the final distributable folder: the frozen exe, the portable
-    runtime, and the vendored scripts (config.toml/logs are NOT shipped --
-    generated fresh into this same folder on first real run)."""
+    """Lay out the final distributable folder: the frozen exe (+ its
+    --onedir _internal/ support folder), the portable runtime, and the
+    vendored scripts (config.toml/logs are NOT shipped -- generated fresh
+    into this same folder on first real run)."""
     if DIST_APP_DIR.exists():
         shutil.rmtree(DIST_APP_DIR)
     DIST_APP_DIR.mkdir(parents=True)
 
-    exe_src = REPO_ROOT / "dist" / "_pyinstaller" / "PicalocoAgent.exe"
-    shutil.copy2(exe_src, DIST_APP_DIR / "PicalocoAgent.exe")
+    # --onedir output lands in its own named subfolder, not loose files
+    # directly under --distpath -- distinct from --onefile's single exe.
+    pyinstaller_out = REPO_ROOT / "dist" / "_pyinstaller" / "PicalocoAgent"
+    shutil.copy2(pyinstaller_out / "PicalocoAgent.exe", DIST_APP_DIR / "PicalocoAgent.exe")
+    shutil.copytree(pyinstaller_out / "_internal", DIST_APP_DIR / "_internal")
 
     shutil.copytree(RUNTIME_DIR, DIST_APP_DIR / "runtime")
 

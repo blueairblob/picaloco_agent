@@ -147,16 +147,31 @@ see `picaloco_web/DEVOPS.md` §11 for the full design.
 Live-tested end-to-end against real `oci`/FileMaker under the real scoped
 role — connections, `Check Sync`, a real extract+load cycle, ODBC DSN
 create/verify, and the FileMaker-crash isolation fix (reproduced against a
-genuinely closed FileMaker Pro, confirmed fixed). **Repackaged (2026-09-12)**
-with everything vendored since the last package (GUI redesign, Upload
-Images, `reject_log.py`, the Storage relay): `python.exe build_exe.py` ran
-clean, producing a fresh `dist/PicalocoAgent/`, and `installer.iss` compiled
-successfully against it (`ISCC.exe`, per-user Inno Setup install at
-`C:\Users\si_wh\AppData\Local\Programs\Inno Setup 6\`) into
-`dist/installer/PicalocoAgent-Setup-0.2.0.exe` (~58MB). Neither the rebuilt
-`.exe` nor the installer has actually been *run* yet — compiling clean
-isn't the same as a real install/launch on a clean machine, still open (see
-item 3 below).
+genuinely closed FileMaker Pro, confirmed fixed).
+
+**A real installer run on 2026-09-12 exposed a serious packaging problem,
+not yet fully resolved.** `PicalocoAgent-Setup-0.2.0.exe` (built from the
+GUI-redesign-era `dist/PicalocoAgent/`, first attempt, `--onefile`) was run
+on the dev machine; the wizard completed normally (finish screen shown,
+Norton warned but didn't visibly block it) — but afterward
+`%LOCALAPPDATA%\Programs\PicalocoAgent` didn't exist at all: no files, and
+`reg.exe query` confirmed no uninstall registry entry either. Most likely
+explanation: Norton auto-quarantined the whole freshly-installed, unsigned
+app *after* the wizard reported success, not a real Inno Setup failure —
+"the wizard finished" isn't proof an unsigned exe actually stuck around.
+**Response so far:** switched `build_exe.py`/`installer.iss` from
+`--onefile` to `--onedir` (PicalocoAgent.exe + a sibling `_internal/`
+folder instead of a single self-extracting exe) — removes the
+%TEMP%-self-extraction-on-every-launch behaviour that AV heuristics most
+commonly key on for this "dropper" classification — and switched the
+installer's desktop-shortcut task to checked-by-default (a smaller, separate
+finding from the same test: even setting aside AV, a real user lost track
+of where the app had installed to, since there's no icon unless that task
+is explicitly ticked). Rebuilt and recompiled clean with both fixes.
+**Not yet re-tested against a real install** — `--onedir` is the standard
+mitigation for this AV pattern but isn't guaranteed; if it recurs, check
+Norton's own History/Quarantine for the actual detection name before
+assuming code signing is the only way forward.
 
 Outstanding:
 
@@ -167,8 +182,8 @@ Outstanding:
    as the only gap, finishing cleanly (exit 0) instead of the old always-red
    "failed" result.
 2. ~~Not yet repackaged~~ **Done 2026-09-12** — see Status paragraph above.
-3. **Installer compiles clean, not yet installed anywhere.** `installer.iss`
-   packages `dist/PicalocoAgent/` as-is: per-user install
+3. **Installer rebuilt `--onedir`, not yet re-tested by an actual install.**
+   `installer.iss` packages `dist/PicalocoAgent/` as-is: per-user install
    (`PrivilegesRequired=lowest`, default dir
    `%LOCALAPPDATA%\Programs\PicalocoAgent`), no admin rights requested,
    because nothing this app does needs them — the ODBC DSN it writes is a
@@ -179,10 +194,9 @@ Outstanding:
    (or wherever Inno Setup actually landed — `winget`'s install path isn't
    fixed across machines; also check `C:\Program Files (x86)\Inno Setup 6\`)
    — needs `dist\PicalocoAgent\` to already exist (run `build_exe.py`
-   first). **Still not run even once past the compile step** — no one has
-   actually double-clicked `PicalocoAgent-Setup-0.2.0.exe`, gone through the
-   wizard, and confirmed the installed app launches and works. That's the
-   real next step, not just re-compiling.
+   first). **The real open question is whether `--onedir` actually survives
+   a real install this time** (see Status paragraph above) — that's the
+   next concrete step, not just re-compiling.
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.

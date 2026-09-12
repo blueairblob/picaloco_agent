@@ -1,9 +1,9 @@
 ; installer.iss -- Inno Setup script for PicalocoAgent.
 ;
 ; Produces a single-file installer .exe from dist/PicalocoAgent/ (the folder
-; build_exe.py assembles: PicalocoAgent.exe + runtime/ + vendor/ + workers/).
-; Run build_exe.py FIRST -- this script only packages what's already there,
-; it doesn't invoke PyInstaller itself.
+; build_exe.py assembles: PicalocoAgent.exe + _internal/ + runtime/ +
+; vendor/ + workers/). Run build_exe.py FIRST -- this script only packages
+; what's already there, it doesn't invoke PyInstaller itself.
 ;
 ; Compile with the Inno Setup Compiler (ISCC.exe), either via its GUI or, on
 ; the dev machine this was actually built on, a per-user install (not
@@ -24,6 +24,16 @@
 ; AppVersion is set by hand below -- keep it in sync with src/version.py's
 ; __version__ when bumping (no build-time link between the two; both are
 ; small, rarely-changing, hand-edited values, same as elsewhere in this repo).
+;
+; --onedir, not --onefile (2026-09-12): see build_exe.py's own docstring --
+; a real install on the dev machine vanished entirely (no folder, no
+; uninstall registry entry) after Norton flagged it, most likely an
+; auto-quarantine of the self-extracting --onefile exe rather than an Inno
+; failure. --onedir avoids the %TEMP% self-extraction step that heuristic
+; AV keys on. Desktop shortcut now defaults to CHECKED (was unchecked) --
+; a real user lost track of where the installed app was after a normal
+; install completed; a desktop icon by default is a cheap way to avoid a
+; repeat, independent of the AV question.
 
 #define MyAppName "Picaloco Agent"
 #define MyAppVersion "0.2.0"
@@ -54,13 +64,15 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
 [Files]
-; Ship the exe, the portable runtime, and the vendored scripts/workers as-is.
-; config.toml/logs are NOT part of the source tree (build_exe.py doesn't
-; generate them) -- the app creates both fresh in {app} on first real run.
+; Ship the exe, its --onedir _internal/ support folder, the portable
+; runtime, and the vendored scripts/workers as-is. config.toml/logs are NOT
+; part of the source tree (build_exe.py doesn't generate them) -- the app
+; creates both fresh in {app} on first real run.
 Source: "{#MySourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MySourceDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MySourceDir}\vendor\*"; DestDir: "{app}\vendor"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MySourceDir}\workers\*"; DestDir: "{app}\workers"; Flags: ignoreversion recursesubdirs createallsubdirs
