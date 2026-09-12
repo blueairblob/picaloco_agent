@@ -5,8 +5,12 @@
 ; Run build_exe.py FIRST -- this script only packages what's already there,
 ; it doesn't invoke PyInstaller itself.
 ;
-; Compile with the Inno Setup Compiler (ISCC.exe), either via its GUI or:
-;     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+; Compile with the Inno Setup Compiler (ISCC.exe), either via its GUI or, on
+; the dev machine this was actually built on, a per-user install (not
+; Program Files):
+;     "C:\Users\si_wh\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer.iss
+; (winget's install location varies by machine -- if ISCC.exe isn't there,
+; check both that path and "C:\Program Files (x86)\Inno Setup 6\".)
 ; Output lands in dist\installer\PicalocoAgent-Setup-<version>.exe.
 ;
 ; Install scope is deliberately per-user, no admin rights required

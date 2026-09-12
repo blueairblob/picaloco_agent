@@ -147,10 +147,16 @@ see `picaloco_web/DEVOPS.md` §11 for the full design.
 Live-tested end-to-end against real `oci`/FileMaker under the real scoped
 role — connections, `Check Sync`, a real extract+load cycle, ODBC DSN
 create/verify, and the FileMaker-crash isolation fix (reproduced against a
-genuinely closed FileMaker Pro, confirmed fixed). Packaged once already
-(PyInstaller + embeddable runtime assembled into `dist/PicalocoAgent/`,
-confirmed launches) — not yet repackaged with the Upload Images/GUI-redesign
-changes.
+genuinely closed FileMaker Pro, confirmed fixed). **Repackaged (2026-09-12)**
+with everything vendored since the last package (GUI redesign, Upload
+Images, `reject_log.py`, the Storage relay): `python.exe build_exe.py` ran
+clean, producing a fresh `dist/PicalocoAgent/`, and `installer.iss` compiled
+successfully against it (`ISCC.exe`, per-user Inno Setup install at
+`C:\Users\si_wh\AppData\Local\Programs\Inno Setup 6\`) into
+`dist/installer/PicalocoAgent-Setup-0.2.0.exe` (~58MB). Neither the rebuilt
+`.exe` nor the installer has actually been *run* yet — compiling clean
+isn't the same as a real install/launch on a clean machine, still open (see
+item 3 below).
 
 Outstanding:
 
@@ -160,27 +166,23 @@ Outstanding:
    `InvalidKey` image_nos (see `upload_images_oci.py`'s `InvalidKeyError`)
    as the only gap, finishing cleanly (exit 0) instead of the old always-red
    "failed" result.
-2. **Not yet repackaged** since the GUI redesign (tabs, ODBC setup, progress
-   indicator, Upload Images) and everything vendored since (including
-   `reject_log.py` and the Storage relay) — `dist/PicalocoAgent/` reflects
-   an earlier version. Needs a real Windows session:
-   `python.exe build_exe.py` from this repo's root.
-3. **Inno Setup script written (`installer.iss`), not yet compiled or run.**
-   Inno Setup itself is installed on the dev machine
-   (`winget install JRSoftware.InnoSetup`); `build_exe.py` still only
-   assembles `dist/PicalocoAgent/` (unchanged, deliberately — packaging the
-   folder into an installer is a separate step). `installer.iss` packages
-   that folder as-is: per-user install (`PrivilegesRequired=lowest`, default
-   dir `%LOCALAPPDATA%\Programs\PicalocoAgent`), no admin rights requested,
+2. ~~Not yet repackaged~~ **Done 2026-09-12** — see Status paragraph above.
+3. **Installer compiles clean, not yet installed anywhere.** `installer.iss`
+   packages `dist/PicalocoAgent/` as-is: per-user install
+   (`PrivilegesRequired=lowest`, default dir
+   `%LOCALAPPDATA%\Programs\PicalocoAgent`), no admin rights requested,
    because nothing this app does needs them — the ODBC DSN it writes is a
    User DSN under `HKCU` (`src/odbc_setup.py`) and `vendor/config.toml`/
    `vendor/logs/` are written next to the exe on every run
    (`sync_runner.py`). Compile with:
-   `"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss` — needs
-   `dist\PicalocoAgent\` to already exist (run `build_exe.py` first).
-   Output: `dist\installer\PicalocoAgent-Setup-<version>.exe`. Not yet run
-   even once — this needs a real Windows machine with Inno Setup installed;
-   nothing here has been test-installed on a clean machine yet.
+   `"C:\Users\si_wh\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer.iss`
+   (or wherever Inno Setup actually landed — `winget`'s install path isn't
+   fixed across machines; also check `C:\Program Files (x86)\Inno Setup 6\`)
+   — needs `dist\PicalocoAgent\` to already exist (run `build_exe.py`
+   first). **Still not run even once past the compile step** — no one has
+   actually double-clicked `PicalocoAgent-Setup-0.2.0.exe`, gone through the
+   wizard, and confirmed the installed app launches and works. That's the
+   real next step, not just re-compiling.
 4. **Thumbnail size gap** (see Upload Images above) — new images upload at
    full size (~13KB) rather than the historical thumbnail size (~5.6KB);
    there's no live thumbnail-generation step anywhere in this pipeline today.
