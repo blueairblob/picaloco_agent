@@ -34,13 +34,22 @@ happen as a side effect of merely importing this module. Call
 ensure_password() before anything that reads TARGET['pwd']; has_password()
 alone only reflects whatever's already cached, it never triggers a fetch.
 
-SERVICE_KEY (Storage upload, for the Upload Images action) is UNCHANGED
-for now -- still resolved the old (baked-secret) way, still a materially
-BIGGER risk than the DB password above: Supabase's service_role key
-bypasses RLS across the ENTIRE database and Storage, not just images.
-Relaying Storage uploads through a second server-side function (so this
-app never holds that key at all, the same way the DB password no longer
-does) is a separate, not-yet-built piece -- see picaloco_web/DEVOPS.md §11.
+SERVICE_KEY (Storage upload, for the Upload Images action) now follows the
+SAME two-path model as the DB password above (2026-09-12):
+  1. A registration key configured -> vendor/scripts/upload_images_oci.py's
+     own --registration-key mode (resolved there via env var
+     RAT_AGENT_REGISTRATION_KEY, set by sync_runner.py's _base_env()) routes
+     every Storage call through picaloco_web's api/agent-storage-*.ts relay
+     instead of talking to Storage directly -- service_key below is never
+     read at all on this path. This is the real mechanism for any actual
+     distributed install, matching the DB password: no service_role key
+     ships in the .exe.
+  2. No registration key configured: fall back to the OLD build-time
+     mechanism below (_secret.py / PICALOCO_AGENT_SERVICE_KEY env) -- kept
+     ONLY for local development convenience, exactly like _dev_fallback_pwd()
+     above. A real distributed .exe has no _secret.py, so this is naturally
+     inert there.
+See picaloco_web/DEVOPS.md §11 for the relay's build/debug history.
 
 IMPORTANT: the DB role behind all this must stay scoped down to exactly
 what the sync pipeline needs (rat_migration.* + rat.* read/write, nothing
@@ -165,5 +174,12 @@ def has_password() -> bool:
     return bool(TARGET["pwd"])
 
 
-def has_service_key() -> bool:
-    return bool(TARGET["service_key"])
+def has_storage_access() -> bool:
+    """Synchronous, no network call -- true if there's SOME way for Upload
+    Images to reach Storage (a configured registration key, relayed through
+    picaloco_web, or the local dev fallback), mirroring
+    has_credential_source() above. A configured key can still turn out to
+    be revoked -- that's only discovered when upload_images_oci.py actually
+    calls the relay."""
+    key = local_config.load().get("registration_key", "").strip()
+    return bool(key) or bool(TARGET["service_key"])

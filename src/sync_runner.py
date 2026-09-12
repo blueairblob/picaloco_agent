@@ -183,6 +183,11 @@ def write_config() -> None:
 def _base_env() -> dict:
     env = dict(os.environ)
     env["RAT_TARGET_PWD_OCI"] = TARGET["pwd"]
+    # Storage access for upload_images_oci.py, same two-path precedence as
+    # target_config.py's own docstring: a configured registration key takes
+    # the relay path there (RAT_AGENT_REGISTRATION_KEY), service_key below
+    # is the dev-fallback that path is checked before falling back to.
+    env["RAT_AGENT_REGISTRATION_KEY"] = local_config.load().get("registration_key", "").strip()
     env["RAT_OCI_SERVICE_KEY"] = TARGET["service_key"]
     # The bundled runtime must never resolve packages from outside its own
     # Lib/site-packages (confirmed live: pip silently "already satisfies"

@@ -28,7 +28,7 @@ import sync_runner
 import odbc_setup
 import target_config
 from local_config import DSN_NAME
-from target_config import has_service_key
+from target_config import has_storage_access
 from tooltip import Tooltip
 from version import __version__
 
@@ -545,10 +545,11 @@ class App(tk.Tk):
                           summarize=self._summarize_result)
 
     def _run_upload_images(self):
-        if not has_service_key():
+        if not has_storage_access():
             messagebox.showerror(
                 "Not configured",
-                "This build has no Storage service key baked in — contact support.")
+                "No registration key set and this build has no Storage access baked in — "
+                "set a registration key via Help → Registration...")
             return
         if not messagebox.askyesno(
             "Upload Images",
