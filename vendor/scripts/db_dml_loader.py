@@ -44,6 +44,7 @@ Version: 1.0
 
 import sys
 import os
+import zlib
 os.system('chcp 65001')  # Set console to UTF-8
 from pathlib import Path
 import re
@@ -51,7 +52,7 @@ import tomli
 import pandas as pd
 from PIL import Image
 #from supabase import create_client, Client
-from sqlalchemy import create_engine, MetaData, Table, select, insert, inspect, text
+from sqlalchemy import create_engine, MetaData, Table, select, insert, inspect, text, or_
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -61,7 +62,6 @@ import logging
 import argparse
 import glob
 from tqdm import tqdm
-import io
 from collections import OrderedDict
 from sqlalchemy.exc import IntegrityError, DataError
 from psycopg2.errors import UniqueViolation, ForeignKeyViolation, StringDataRightTruncation
@@ -204,75 +204,127 @@ def clear_existing_reject_file(file_path):
         os.remove(reject_file_path)
         print(f"Deleted existing reject file: {reject_file_path}")
         
-def preprocess_values(values_part):
-    """Preprocess the VALUES part to handle both single and double quotes."""
-    # Replace escaped quotes with placeholder
-    values_part = values_part.replace("''", "§SINGLE§").replace('""', "§DOUBLE§")
-    
-    # Replace content inside quotes with placeholders
-    single_quoted = re.findall(r"'(.*?)'", values_part)
-    double_quoted = re.findall(r'"(.*?)"', values_part)
-    
-    for i, content in enumerate(single_quoted):
-        values_part = values_part.replace(f"'{content}'", f"§S{i}§", 1)
-    for i, content in enumerate(double_quoted):
-        values_part = values_part.replace(f'"{content}"', f"§D{i}§", 1)
-    
-    return values_part, single_quoted, double_quoted
+def _split_top_level(s: str, sep: str = ',') -> list:
+    """Split `s` on top-level `sep`, ignoring separators (and parens) that
+    fall inside a single- or double-quoted span. Handles doubled-quote-char
+    escaping (a doubled quote char inside a span of the same quote type,
+    e.g. two single-quotes back to back inside a single-quoted string)
+    so an embedded quote doesn't end the span early. This is the one
+    primitive both row-splitting
+    (`(r1), (r2), ...`) and field-splitting (within one `(...)` row) go
+    through below -- a real FileMaker DML export mixes single- and
+    double-quoted strings, NULL, bare numbers, and Timestamp(...)-wrapped
+    values, and free-text fields routinely contain commas/parens/the other
+    quote character as literal content (confirmed against test/test.sql,
+    e.g. a description with an embedded unmatched ')'). Depth-tracking
+    parens (rather than a flat split) is what makes this safe for
+    Timestamp('...') and for splitting a whole multi-row VALUES blob into
+    its `(...)`-wrapped rows in one pass."""
+    parts, buf, depth = [], [], 0
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c in ("'", '"'):
+            quote = c
+            buf.append(c)
+            i += 1
+            while i < n:
+                if s[i] == quote:
+                    if i + 1 < n and s[i + 1] == quote:
+                        buf.append(s[i]); buf.append(s[i + 1])
+                        i += 2
+                        continue
+                    buf.append(s[i])
+                    i += 1
+                    break
+                buf.append(s[i])
+                i += 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+        if c == sep and depth == 0:
+            parts.append(''.join(buf))
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    parts.append(''.join(buf))
+    return parts
 
-def postprocess_dataframe(df, single_quoted, double_quoted):
-    """Postprocess the DataFrame to restore quoted content."""
-    for column in df.columns:
-        df[column] = df[column].apply(lambda x: x.replace("§SINGLE§", "'").replace("§DOUBLE§", '"') if isinstance(x, str) else x)
-        for i, content in enumerate(single_quoted):
-            df[column] = df[column].apply(lambda x: content if x == f"§S{i}§" else x)
-        for i, content in enumerate(double_quoted):
-            df[column] = df[column].apply(lambda x: content if x == f"§D{i}§" else x)
-    return df
+def _parse_sql_value(token: str):
+    """Convert one raw VALUES token (already isolated by _split_top_level)
+    into a Python value: NULL -> None; Timestamp('...') -> its inner string
+    (matches how the same column already looks when NOT Timestamp-wrapped
+    -- see test/test.sql, where entry_date appears both ways); a quoted
+    string -> its unescaped content (doubled-quote-char escape undone,
+    leading E/e stripped first -- Postgres's E'...' extended-string-literal
+    prefix, which df_to_sql_bulk_insert()'s 'supabase' dialect branch always
+    emits, marks backslash-escape support only, it doesn't change how the
+    quoted span itself is delimited); a bare number -> int/float; anything
+    else -> the raw stripped text."""
+    token = token.strip()
+    if not token:
+        return None
+    if token.upper() == 'NULL':
+        return None
+    m = re.match(r'^[Tt]imestamp\s*\((.*)\)$', token, re.DOTALL)
+    if m:
+        token = m.group(1).strip()
+    if len(token) >= 3 and token[0] in ('E', 'e') and token[1] in ("'", '"'):
+        token = token[1:]
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        quote = token[0]
+        return token[1:-1].replace(quote * 2, quote)
+    try:
+        return int(token) if re.match(r'^[+-]?\d+$', token) else float(token)
+    except ValueError:
+        return token
 
 def parse_insert_statement(insert_statement, file_path, first_reject=True):
-    """Parse a SQL INSERT statement using pandas, handling both single and double quotes."""
+    """Parse a SQL INSERT statement via a real character-level tokenizer
+    (see _split_top_level/_parse_sql_value) instead of pd.read_csv, which
+    has no notion of SQL quoting and breaks on any of: double-quoted
+    strings, Timestamp('...')-wrapped values, or embedded punctuation
+    inside a free-text field (all confirmed present in a realistic
+    FileMaker export -- test/test.sql). Handles a statement with many
+    VALUES row-tuples (the real per-table export shape -- one INSERT per
+    table, thousands of rows), not just one."""
     table_name = "Unknown"
     columns = []
     try:
-        # Extract table name
-        table_match = re.search(r'INSERT INTO `?(\w+)`?', insert_statement)
+        # Table name: INSERT INTO [schema.][`"]tbl[`"] ( -- schema-qualified
+        # (rat_migration.ratcatalogue) is what a real export actually
+        # writes (df_to_sql_bulk_insert()'s insert_header); bare or
+        # quote-wrapped table names (as in test/test.sql) also match.
+        table_match = re.search(r'INSERT INTO\s+(?:[\w"]+\.)?[`"]?(\w+)[`"]?\s*\(', insert_statement)
         table_name = table_match.group(1) if table_match else "Unknown"
 
         # Extract column names
         columns_match = re.search(r'\((.*?)\)[\s\n]*VALUES', insert_statement, re.DOTALL)
-        if columns_match:
-            columns = [col.strip('` ') for col in columns_match.group(1).split(',')]
-        else:
-            columns = []
+        columns = [col.strip(' `"') for col in columns_match.group(1).split(',')] if columns_match else []
 
         # Extract VALUES part
-        values_part = re.split(r'VALUES\s*', insert_statement, flags=re.IGNORECASE)[1]
-        values_part = values_part.strip().rstrip(';')
-        
-        # Preprocess VALUES part
-        processed_values, single_quoted, double_quoted = preprocess_values(values_part)
-        
-        # Use pandas to read the values
-        df = pd.read_csv(io.StringIO(processed_values), 
-                         header=None, 
-                         names=columns, 
-                         skipinitialspace=True,
-                         keep_default_na=False,
-                         na_values=['NULL'])
-        
-        # Postprocess the DataFrame
-        df = postprocess_dataframe(df, single_quoted, double_quoted)
+        values_part = re.split(r'VALUES\s*', insert_statement, maxsplit=1, flags=re.IGNORECASE)[1]
+        values_part = values_part.strip().rstrip(';').strip()
 
-        # Convert DataFrame to list of dictionaries
-        data_list = df.to_dict('records')
-
-        # Check for mismatches
-        if len(df.columns) != len(columns):
-            reason = f"Mismatch in column count. Expected: {len(columns)}, Found: {len(df.columns)}"
-            print(reason)
-            write_rejected_data(file_path, values_part, values_part, reason, table_name, columns, first_reject)
-            first_reject = False
+        data_list = []
+        for row_idx, row_text in enumerate(_split_top_level(values_part, ',')):
+            row_text = row_text.strip()
+            if not (row_text.startswith('(') and row_text.endswith(')')):
+                reason = f"Row {row_idx}: not a parenthesised tuple: {row_text[:120]!r}"
+                write_rejected_data(file_path, row_text, row_text, reason, table_name, columns, first_reject)
+                first_reject = False
+                continue
+            fields = _split_top_level(row_text[1:-1], ',')
+            if len(fields) != len(columns):
+                reason = f"Row {row_idx}: mismatch in column count. Expected: {len(columns)}, Found: {len(fields)}"
+                print(reason)
+                write_rejected_data(file_path, row_text, row_text, reason, table_name, columns, first_reject)
+                first_reject = False
+                continue
+            data_list.append({col: _parse_sql_value(val) for col, val in zip(columns, fields)})
 
         return table_name, data_list
     except Exception as e:
@@ -450,6 +502,47 @@ def clean_record_data(record):
     """Clean all string values in a record dictionary."""
     return {k: clean_string_data(v) for k, v in record.items()}
           
+def _apply_upsert_conflict(stmt, tgt_table_obj, uniq_columns, record):
+    """Attach the ON CONFLICT clause for a natural-key upsert -- DO UPDATE
+    when there's real payload to refresh, DO NOTHING when there isn't.
+
+    Added 2026-09-13, replacing a previous on_conflict_do_nothing() everywhere
+    -- see CLAUDE.md's "Loader status" for the full story. That meant once a
+    row existed for a given natural key, ITS DATA COULD NEVER BE CORRECTED BY
+    ANY FUTURE SYNC, full stop -- confirmed live trying to fix 4 known-corrupt
+    rat.catalog rows via a normal Stage 2 re-run, which silently did nothing.
+
+    Which columns update: every column actually being inserted for this
+    record, except the conflict target itself (unchanged by definition --
+    it's what matched) and the CREATION audit columns (created_by/
+    created_date: preserve when the row was first created; modified_by/
+    modified_date, deliberately not excluded, should move to reflect this
+    sync having touched the row). Falls back to DO NOTHING when nothing's
+    left after excluding the above -- e.g. country's only real column IS its
+    own natural key, so there's genuinely nothing to refresh.
+
+    WHERE guard: only fires the UPDATE when at least one real payload column
+    (i.e. excluding modified_by/modified_date themselves, which trivially
+    "differ" every run) is actually IS DISTINCT FROM the existing row.
+    Without this, every row in a 141k-row table gets a fresh modified_date on
+    every single Full Sync regardless of whether anything about it actually
+    changed -- unnecessary MVCC bloat/write amplification at this table's
+    scale, and it would make modified_date meaningless as "last real edit"."""
+    excluded = set(uniq_columns) | {"id", "created_by", "created_date"}
+    update_cols = {col for col in record if col not in excluded and col in tgt_table_obj.c}
+    if not update_cols:
+        return stmt.on_conflict_do_nothing(index_elements=uniq_columns)
+
+    guard_cols = update_cols - {"modified_by", "modified_date"}
+    stmt = stmt.on_conflict_do_update(
+        index_elements=uniq_columns,
+        set_={col: stmt.excluded[col] for col in update_cols},
+        where=or_(*(tgt_table_obj.c[col].is_distinct_from(stmt.excluded[col])
+                    for col in guard_cols)) if guard_cols else None,
+    )
+    return stmt
+
+
 def batch_upsert(table_name, data, uniq_columns=['id'], return_after_batch=False, quiet=True, batch_data={}):
     """
     Perform batch upsert operations with bulk insert optimization while maintaining compatibility
@@ -498,12 +591,31 @@ def batch_upsert(table_name, data, uniq_columns=['id'], return_after_batch=False
             batches = [data[y:y + batch_size] for y in range(0, data_len, batch_size)]
         
         # Per batch
-        for batch in tqdm(batches, desc=f"Upserting {data_len} to {table_name}", disable=quiet): 
+        for batch in tqdm(batches, desc=f"Upserting {data_len} to {table_name}", disable=quiet):
             # Clean data in the batch
             cleaned_batch = [clean_record_data(record) for record in batch]
-            
+
+            # Postgres refuses ON CONFLICT DO UPDATE if the batch's own VALUES
+            # list uses the same conflict key twice ("ON CONFLICT DO UPDATE
+            # command cannot affect row a second time") -- a real risk, not
+            # hypothetical: 13 known duplicate image_no rows in the FileMaker
+            # source (see CLAUDE.md's "Verified facts") resolve to the same
+            # catalog_id, so catalog_metadata/usage/picture_metadata can
+            # legitimately build a batch with the same key twice.
+            # on_conflict_do_nothing() tolerated this silently; do_update()
+            # does not. Dedupe last-value-wins within EACH batch (not the
+            # whole `data` list -- Postgres has no problem with the same key
+            # across two SEPARATE statements, only within one VALUES list),
+            # matching migrate_catalog()'s own OrderedDict pattern for
+            # exactly this reason.
+            if uniq_columns != ['id']:
+                deduped = OrderedDict()
+                for record in cleaned_batch:
+                    deduped[tuple(record.get(c) for c in uniq_columns)] = record
+                cleaned_batch = list(deduped.values())
+
             # Check data length
-            len_err = False     
+            len_err = False
             for record in cleaned_batch:                        
                 # Check data lengths before insert
                 for col, max_length in columns_info.items():
@@ -531,23 +643,23 @@ def batch_upsert(table_name, data, uniq_columns=['id'], return_after_batch=False
                 # Try bulk insert first
                 stmt = pg_insert(tgt_table_obj).values(cleaned_batch)
                 if uniq_columns != ['id']:
-                    stmt = stmt.on_conflict_do_nothing(index_elements=uniq_columns)
-                
+                    stmt = _apply_upsert_conflict(stmt, tgt_table_obj, uniq_columns, cleaned_batch[0])
+
                 result = supabase.execute(stmt)
                 supabase.commit()
                 success_cnt += len(cleaned_batch)
-                
+
             except (IntegrityError, DataError) as e:
                 supabase.rollback()
                 logger.debug(f"{table_name}: Bulk insert failed, falling back to individual inserts")
-                
+
                 # Fall back to individual inserts
                 for record in cleaned_batch:
                     try:
                         stmt = pg_insert(tgt_table_obj).values(record)
                         if uniq_columns != ['id']:
-                            stmt = stmt.on_conflict_do_nothing(index_elements=uniq_columns)
-                        
+                            stmt = _apply_upsert_conflict(stmt, tgt_table_obj, uniq_columns, record)
+
                         result = supabase.execute(stmt)
                         supabase.commit()
                         success_cnt += 1
@@ -1071,7 +1183,12 @@ def migrate_route(df):
     """Migrate route data to Supabase."""
     tgt_table = 'route'
     logger.info(f"{tgt_table}: Starting migration")
-    routes = df[[tgt_table, 'start_location', 'end_location']].dropna(subset=['route']).drop_duplicates()
+    # organisation_id/country_id/remarks added Session 23 -- rat_migration.ratroutes
+    # already carried 'organisation'/'country'/'Remarks', but rat.route had no
+    # columns for them and this function never read them. See
+    # devlog/worksheet.md Session 23 and supabase/schema/add_collection_route_columns.sql.
+    routes = df[[tgt_table, 'start_location', 'end_location', 'organisation', 'country', 'Remarks']] \
+        .dropna(subset=['route']).drop_duplicates()
     route_data = OrderedDict()
     Location = get_table('location', tgt_schema)
     for _, row in routes.iterrows():
@@ -1079,14 +1196,95 @@ def migrate_route(df):
         # Get FKs
         start_location_id = get_location_id(Location, row['start_location'], route)
         end_location_id = get_location_id(Location, row['end_location'], route)
-        route_data[route] = {
+        record = {
             'name': route,
             'start_location_id': start_location_id,
-            'end_location_id': end_location_id
+            'end_location_id': end_location_id,
+            'organisation_id': lookup_caches['organisation'].get(stripy(row['organisation'])),
+            'country_id': lookup_caches['country'].get(stripy(row['country'])),
+            'remarks': row['Remarks'],
         }
+        _quarantine_data_entry_errors(record, ['remarks'], tgt_table, route)
+        route_data[route] = record
     route_data_lst = list(route_data.values())
     batch_upsert(f"{tgt_schema}.{tgt_table}", route_data_lst, uniq_columns=['name'])
     logger.info(f"{tgt_table}: Completed migration. Migrated {len(routes)} routes")
+
+# FileMaker's raw staging column name -> rat.catalog's snake_case name, for
+# the handful of columns whose staging name doesn't already match the target
+# schema 1:1 the way every other column here does. Without this,
+# migrate_catalog()'s straight `col in row` lookup below silently found
+# nothing for these four and they went permanently NULL -- confirmed live
+# 2026-09-13 (0/141,244 populated), found while scoping the backtick audit's
+# column comparison, unrelated to that bug. See devlog/worksheet.md Session 23.
+CATALOG_COLUMN_RENAME = {
+    'works_number': 'Works number',
+    'year_built': 'Year built',
+    'plant_code': 'Plant code',
+    'bw_image_no': 'BW_image_no',
+}
+
+# General export-time data-quality validation (Session 23, 2026-09-14) -- the
+# client's own wider ask ("lots of junk in the FileMaker database"), which
+# the narrower CATALOG_RENAMED_COLUMN_MAX_LEN check above was the first,
+# column-specific instance of (found: image_no cmuk0089's "Year built" held
+# a 31,008-char runaway paste). Generalized to every text column
+# migrate_catalog() writes, via two independent signals rather than one
+# fixed length -- a single ceiling can't work across columns as different as
+# a 4-digit year and a 2000+-character photo description:
+#
+# 1. A generous absolute length backstop, for the "someone pasted an entire
+#    unrelated document into this field" case regardless of its content.
+# 2. Compression-ratio-based repetition detection -- catches the actually
+#    confirmed real-world failure mode (a short phrase repeated hundreds of
+#    times) independent of what "normal length" looks like for any given
+#    column, which a fixed ceiling per-column would need hand-tuning for.
+GENERAL_TEXT_MAX_LEN = 5000  # rat.catalog's own longest legitimate value today (description) is 2,294 chars
+
+def _looks_like_runaway_repetition(value: str) -> bool:
+    """True if `value` compresses far better than any real narrative text
+    would -- the signature of a short phrase pasted many times in a row,
+    not a length judgement. Threshold and minimum length chosen with
+    generous margin against the one confirmed real case (cmuk0089's Year
+    built: ~350x repetition of one ~40-char phrase, compresses to well
+    under 1% of its original size)."""
+    if len(value) < 200:
+        return False  # too short for a compression ratio to mean anything
+    compressed = zlib.compress(value.encode('utf-8', errors='ignore'), level=9)
+    return len(compressed) / len(value) < 0.10
+
+def _quarantine_data_entry_errors(record, columns, table_name, ref_id):
+    """Shared version of the "looks like a FileMaker data-entry accident"
+    guard, for tables added Session 23 (route/collection) that don't have an
+    image_no of their own -- ref_id is whatever human-readable identifier
+    that table's rows actually have (route/collection name, builder code),
+    used in the reject_log reason instead. Mutates `record` in place, same
+    semantics as migrate_catalog()/migrate_builder()'s own inline versions
+    (kept inline there rather than retrofitted to this shared version, to
+    avoid touching already-verified, already-live code for this session's
+    unrelated route/collection fix)."""
+    for col in columns:
+        val = record.get(col)
+        if not isinstance(val, str):
+            continue
+        stripped = val.strip()
+        if not stripped:
+            record[col] = None
+            continue
+        if len(stripped) > GENERAL_TEXT_MAX_LEN:
+            reason = f"{len(stripped)} chars, exceeds the generous sanity ceiling ({GENERAL_TEXT_MAX_LEN})"
+        elif _looks_like_runaway_repetition(stripped):
+            reason = f"{len(stripped)} chars, looks like a repeated/copy-paste accident (compresses to under 10% of its size)"
+        else:
+            continue
+        reject_log.log_reject(
+            config, target_profile, source_script="db_dml_loader.py", stage="load",
+            severity="reject", table_name=table_name,
+            reason=(f"{table_name}.{col} (ref={ref_id!r}) looks like a FileMaker data-entry "
+                    f"error: {reason}. Not loaded. First 200 chars: {stripped[:200]!r}"),
+            source_data={col: val}, run_id=run_id,
+        )
+        record[col] = None
 
 def migrate_catalog(df):
     """Migrate catalog data to Supabase."""
@@ -1095,19 +1293,55 @@ def migrate_catalog(df):
     # Get the target table structure
     Catalog = get_table('catalog', tgt_schema)
     # Get list of valid column names from the SQLAlchemy Table object
-    valid_columns = [c.name for c in Catalog.columns] 
+    valid_columns = [c.name for c in Catalog.columns]
     #logger.debug(f"{tgt_table}: Valid columns in target schema: {valid_columns}")
     catalog_data = OrderedDict()
-    
+
     for _, row in df.iterrows():
         try:
-            image_no = stripy(row['image_no']) 
-            # Create data dictionary with only valid columns
+            image_no = stripy(row['image_no'])
+            # Create data dictionary with only valid columns. CATALOG_COLUMN_RENAME
+            # maps a target column to its differently-named staging source column
+            # where the two don't already match verbatim (see its own docstring).
             record = {
-                col: row[col] 
-                for col in valid_columns 
-                if col in row and col not in ['id', 'created_date']  # Exclude auto-generated columns
-            }          
+                col: row[CATALOG_COLUMN_RENAME.get(col, col)]
+                for col in valid_columns
+                if CATALOG_COLUMN_RENAME.get(col, col) in row and col not in ['id', 'created_date']  # Exclude auto-generated columns
+            }
+            # Quarantine (not silently truncate or load) any text column whose
+            # value looks like a FileMaker data-entry accident -- see
+            # GENERAL_TEXT_MAX_LEN/_looks_like_runaway_repetition()'s own
+            # docstrings. image_no is excluded: it's the row's own natural
+            # key (nulling it would violate the NOT NULL constraint and break
+            # the row's identity), and its own corruption is already handled
+            # separately (InvalidKeyError / audit_backtick_corruption.py).
+            for col, val in list(record.items()):
+                if col == 'image_no' or not isinstance(val, str) or not val:
+                    continue
+                # Check the value clean_record_data() will actually insert
+                # (stripped), not the raw staging one -- dry-run testing
+                # against live staging found 15 false positives otherwise:
+                # a genuine short value (e.g. "5634") padded with ~200 chars
+                # of trailing whitespace compresses "well" on the raw string
+                # but is completely fine once stripped, same as it will be
+                # by the time it's actually inserted.
+                stripped = val.strip()
+                if not stripped:
+                    continue
+                if len(stripped) > GENERAL_TEXT_MAX_LEN:
+                    reason = f"{len(stripped)} chars, exceeds the generous sanity ceiling ({GENERAL_TEXT_MAX_LEN})"
+                elif _looks_like_runaway_repetition(stripped):
+                    reason = f"{len(stripped)} chars, looks like a repeated/copy-paste accident (compresses to under 10% of its size)"
+                else:
+                    continue
+                reject_log.log_reject(
+                    config, target_profile, source_script="db_dml_loader.py", stage="load",
+                    severity="reject", image_no=image_no, table_name=tgt_table,
+                    reason=(f"catalog.{col} looks like a FileMaker data-entry error: {reason}. "
+                            f"Not loaded. First 200 chars: {stripped[:200]!r}"),
+                    source_data={col: val}, run_id=run_id,
+                )
+                record[col] = None
             catalog_data[image_no] = record
         except Exception as e:
             logger.error(f"{tgt_table}: Error processing catalog entry {row.get('image_no', 'unknown')}: {str(e)}")
@@ -1228,18 +1462,47 @@ def migrate_usage(df):
 def migrate_collection(df):
     """Migrate collection data to Supabase."""
     logger.info("Starting collection migration")
-    
-    # Filter and prepare collection data
-    collections = df[['collection', 'owner', 'donor', 'storage_location']].dropna(subset=['collection']).drop_duplicates()
+
+    # photographer_id/print_sales/internet_use/publications_use/accession_number/
+    # contact/remarks added Session 23 -- rat_migration.ratcollections already
+    # carried all of these, but rat.collection had no columns for them and this
+    # function never read them. contact holds real people's names/contact
+    # details (donors/collectors) -- anon already has full SELECT on
+    # rat.collection (same as owner/donor, already public), so this makes
+    # contact public too; a deliberate call, not an oversight -- see
+    # devlog/worksheet.md Session 23 and supabase/schema/add_collection_route_columns.sql.
+    collections = df[['collection', 'owner', 'donor', 'storage_location', 'photographer',
+                       'print_sales', 'internet_use', 'publications_use', 'accession_number',
+                       'contact', 'remarks']].dropna(subset=['collection']).drop_duplicates()
     collection_data = []
-    for _, row in collections.iterrows():              
-        collection_data.append({
+    for _, row in collections.iterrows():
+        record = {
             'name': row['collection'],
             'owner': row['owner'],
             'donor': row['donor'],
-            'storage_location': row['storage_location']
-        })
-    
+            'storage_location': row['storage_location'],
+            'photographer_id': lookup_caches['photographer'].get(stripy(row['photographer'])),
+            'print_sales': row['print_sales'] == 'yes',
+            'internet_use': row['internet_use'] == 'yes',
+            'publications_use': row['publications_use'] == 'yes',
+            # stripy(...) or None: a blank source cell can be a pandas NaN
+            # (float) OR a whitespace-only string (confirmed live 2026-09-15:
+            # exactly 2 real rows hold a single space ' ') -- either one
+            # choked the numeric column's bulk-insert path ("invalid input
+            # syntax for type numeric"). pd.notna() alone only catches the
+            # NaN case, not whitespace-only strings (stripy(' ') == '', still
+            # not valid numeric input) -- `or None` catches both by treating
+            # any falsy stripped result as NULL. Individual-record retry
+            # happened to succeed anyway both times (no data actually lost,
+            # verified: all 66 collections landed correctly either way), but
+            # the warning was noise for a non-error.
+            'accession_number': stripy(row['accession_number']) or None,
+            'contact': row['contact'],
+            'remarks': row['remarks'],
+        }
+        _quarantine_data_entry_errors(record, ['contact', 'remarks'], 'collection', row['collection'])
+        collection_data.append(record)
+
     # Perform batch upsert
     batch_upsert(f'{tgt_schema}.collection', collection_data, uniq_columns=['name'])
     logger.info(f"Completed collection migration. Migrated {len(collection_data)} collections")
@@ -1278,7 +1541,15 @@ def migrate_builder(df):
     tgt_table = 'builder'
     logger.info(f"{tgt_table}: Starting builder migration")
     # Assuming 'builder' and 'builder_location' columns exist in the DataFrame
-    builders = df[['Builder code', 'Builder name', 'Location']].dropna(subset=['Builder code']).drop_duplicates()
+    # plant_code/builder_plant/remarks added 2026-09-14 -- rat.builder already
+    # had these columns and rat_migration.ratbuilders already carried the
+    # matching staging data ("Plant code"/"Builder plant"/"Remarks"), but this
+    # function never read or wrote any of the three: 0/518 populated despite
+    # real waiting data. Same dead-column pattern as migrate_catalog()'s
+    # works_number/year_built/plant_code/bw_image_no fix earlier this session
+    # -- see devlog/worksheet.md Session 23.
+    builders = df[['Builder code', 'Builder name', 'Location', 'Plant code',
+                    'Builder plant', 'Remarks']].dropna(subset=['Builder code']).drop_duplicates()
     builder_data = OrderedDict()
     Location = get_table('location', tgt_schema)
     # Fetch the location null value
@@ -1290,15 +1561,48 @@ def migrate_builder(df):
             location_id = get_location_id(Location, row['Location'], f"migrate_{tgt_table}: {builder_code}")
         else:
             location_id = location_nvl
-          
-        builder_data[builder_name] = {
+
+        record = {
             'code': builder_code,
             'name': builder_name,
-            'location_id': location_id
+            'location_id': location_id,
+            'plant_code': row['Plant code'],
+            'builder_plant': row['Builder plant'],
+            'remarks': row['Remarks'],
         }
-        
+        # Same general "looks like a FileMaker data-entry accident" guard as
+        # migrate_catalog() -- see GENERAL_TEXT_MAX_LEN/
+        # _looks_like_runaway_repetition()'s own docstrings. No outliers found
+        # backfilling these live (max lengths 5/41/176), but nothing stops a
+        # future entry from being one.
+        for col in ('plant_code', 'builder_plant', 'remarks'):
+            val = record.get(col)
+            if not isinstance(val, str):
+                continue
+            stripped = val.strip()
+            if not stripped:
+                record[col] = None
+                continue
+            if len(stripped) > GENERAL_TEXT_MAX_LEN:
+                reason = f"{len(stripped)} chars, exceeds the generous sanity ceiling ({GENERAL_TEXT_MAX_LEN})"
+            elif _looks_like_runaway_repetition(stripped):
+                reason = f"{len(stripped)} chars, looks like a repeated/copy-paste accident (compresses to under 10% of its size)"
+            else:
+                continue
+            reject_log.log_reject(
+                config, target_profile, source_script="db_dml_loader.py", stage="load",
+                severity="reject", table_name=tgt_table,
+                reason=(f"builder.{col} (builder_code={builder_code!r}) looks like a FileMaker "
+                        f"data-entry error: {reason}. Not loaded. First 200 chars: "
+                        f"{stripped[:200]!r}"),
+                source_data={col: val}, run_id=run_id,
+            )
+            record[col] = None
+
+        builder_data[builder_name] = record
+
     builder_data_lst = list(builder_data.values())
-    batch_upsert(f"{tgt_schema}.{tgt_table}", builder_data_lst, uniq_columns=['code']) 
+    batch_upsert(f"{tgt_schema}.{tgt_table}", builder_data_lst, uniq_columns=['code'])
     logger.info(f"Completed {tgt_table} migration. Migrated {len(builder_data)} builders")
 
 def stripy(txt):
@@ -1514,13 +1818,47 @@ def migrate_picture_metadata(df):
         # Process all images
         metadata_data = process_image_folder()
         logger.info(f"Processed {len(metadata_data)} images")
-        
+
         # Update catalog IDs
         update_picture_catalog_ids(metadata_data)
-        
+
+        # A local image file whose name matches no catalog row is unlinkable, and
+        # catalog_id is UNIQUE-constrained -- SQL NULL != NULL, so every re-run
+        # inserted yet another orphan copy of it (same trap migrate_catalog_metadata()
+        # already guards against; picture_metadata was missed when that was fixed).
+        # Skip rather than accumulate, and surface each one instead of dropping it
+        # silently -- a file on disk that no catalog row claims is worth seeing.
+        linked = [r for r in metadata_data if r['catalog_id'] is not None]
+        unlinked = [r for r in metadata_data if r['catalog_id'] is None]
+        reject_conn = None
+        for rec in unlinked:
+            if reject_conn is None:
+                try:
+                    reject_conn = reject_log.open_connection(config, target_profile)
+                except Exception:
+                    reject_conn = False
+            if reject_conn:
+                reject_log.log_reject(
+                    config, target_profile, source_script="db_dml_loader.py", stage="load",
+                    severity="ambiguous", image_no=Path(rec['file_name']).stem,
+                    table_name=tgt_table,
+                    reason="picture_metadata: local image file matches no catalog row -- "
+                           "its image_no may have been renamed/removed in FileMaker, or the "
+                           "file is a stale export under an outdated filename.",
+                    source_data={'file_name': rec['file_name']}, run_id=run_id, conn=reject_conn,
+                )
+        if reject_conn:
+            try:
+                reject_conn.close()
+            except Exception:
+                pass
+        if unlinked:
+            logger.warning(f"{tgt_table}: Skipped {len(unlinked)} image file(s) with no matching "
+                           f"catalog row (logged to reject_log)")
+
         # Insert records
-        batch_upsert(f"{tgt_schema}.picture_metadata", metadata_data, uniq_columns=['catalog_id'], quiet=True)
-        logger.info(f"{tgt_schema}: Completed picture_metadata migration. Migrated {len(metadata_data)} picture metadata entries")
+        batch_upsert(f"{tgt_schema}.picture_metadata", linked, uniq_columns=['catalog_id'], quiet=True)
+        logger.info(f"{tgt_schema}: Completed picture_metadata migration. Migrated {len(linked)} picture metadata entries")
         
     except Exception as e:
         logger.error(f"Error during picture metadata migration: {str(e)}")
@@ -1614,11 +1952,13 @@ def main():
         migrate_country(catalog_df)
         cache_lookup_table('country', 'name')  # needed by migrate_organisation/migrate_location next
         migrate_organisation(catalog_df)
+        cache_lookup_table('organisation', 'name')  # needed by migrate_route next (Session 23: route.organisation_id)
         migrate_location(catalog_df)
         cache_lookup_table('location', 'name')  # needed by migrate_route/migrate_builder next
+        migrate_photographer(catalog_df)
+        cache_lookup_table('photographer', 'name')  # needed by migrate_collection next (Session 23: collection.photographer_id)
         migrate_route(routes_df)
         migrate_collection(collections_df)
-        migrate_photographer(catalog_df)
         migrate_builder(builders_df)
         ensure_unknown_builder()  # before the cache rebuild below, so 'UNK' gets cached like any other builder
         migrate_catalog(catalog_df)
