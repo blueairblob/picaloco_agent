@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Sidebar } from './components/Sidebar'
+import { Toasts } from './components/Toasts'
 import { startPage, type Page } from './lib/gating'
 import { useAgent } from './lib/store'
+import { ImagesPage } from './pages/ImagesPage'
+import { SyncPage } from './pages/SyncPage'
 
 export default function App() {
   const store = useAgent()
@@ -29,8 +32,11 @@ export default function App() {
         onThemeChange={store.setTheme}
       />
       <main className="min-w-0 flex-1 overflow-auto p-5">
-        <h1 className="page-title mb-1 text-lg font-bold capitalize">{page}</h1>
+        {page === 'sync' && <SyncPage store={store} onShowDetails={() => setPage('connections')} />}
+        {page === 'images' && <ImagesPage store={store} />}
+        {page !== 'sync' && page !== 'images' && <h1 className="page-title text-xl font-bold capitalize">{page}</h1>}
       </main>
+      <Toasts toasts={store.toasts} onDismiss={store.dismissToast} />
     </div>
   )
 }
