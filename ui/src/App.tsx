@@ -1,14 +1,19 @@
 import { useEffect, useState } from 'react'
+import { ConnectionDetails } from './components/ConnectionDetails'
 import { Sidebar } from './components/Sidebar'
 import { Toasts } from './components/Toasts'
 import { startPage, type Page } from './lib/gating'
 import { useAgent } from './lib/store'
+import { AboutPage } from './pages/AboutPage'
+import { ConnectionsPage } from './pages/ConnectionsPage'
 import { ImagesPage } from './pages/ImagesPage'
+import { RegistrationPage } from './pages/RegistrationPage'
 import { SyncPage } from './pages/SyncPage'
 
 export default function App() {
   const store = useAgent()
   const [page, setPage] = useState<Page | null>(null)
+  const [showDetails, setShowDetails] = useState(false)
 
   // Pick the start page once, when the first state arrives.
   useEffect(() => {
@@ -32,10 +37,13 @@ export default function App() {
         onThemeChange={store.setTheme}
       />
       <main className="min-w-0 flex-1 overflow-auto p-5">
-        {page === 'sync' && <SyncPage store={store} onShowDetails={() => setPage('connections')} />}
+        {page === 'sync' && <SyncPage store={store} onShowDetails={() => setShowDetails(true)} />}
         {page === 'images' && <ImagesPage store={store} />}
-        {page !== 'sync' && page !== 'images' && <h1 className="page-title text-xl font-bold capitalize">{page}</h1>}
+        {page === 'connections' && <ConnectionsPage store={store} />}
+        {page === 'registration' && <RegistrationPage store={store} />}
+        {page === 'about' && <AboutPage version={s.version} />}
       </main>
+      {showDetails && <ConnectionDetails connections={s.connections} onClose={() => setShowDetails(false)} />}
       <Toasts toasts={store.toasts} onDismiss={store.dismissToast} />
     </div>
   )
