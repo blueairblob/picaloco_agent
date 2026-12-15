@@ -2,7 +2,17 @@
 
 A minimal downloadable Windows tool for the RAT volunteer/admin at the
 FileMaker Pro desktop. Not a rewrite of `filemaker_sync` — it wraps its
-scripts, unmodified, behind a small window with seven actions:
+scripts, unmodified, behind a small window with seven actions.
+
+**0.3.0 (2026-12-15): new look.** The window is now a sidebar app styled
+like the picaloco website: pages **Sync · Images · Connections ·
+Registration · About**, and a theme menu (System · Light · Dark · Bespoke
+(RAT), saved in `config.json`). It is a React UI shown by pywebview in an
+Edge WebView2 window. The actions below are unchanged; only where they live
+moved: Config → **Connections**; Check Sync / Sync → **Sync**; Upload
+Images, Open Export Folder and Clear Local Image Cache → **Images**;
+`Help → Registration...` → **Registration**. Design:
+`docs/superpowers/specs/2026-12-15-modern-ui-design.md`.
 
 1. **Set/Config** — the FileMaker connection (Database Name, User, Password,
    DSN). Nothing about `oci`'s host/user/schema themselves is user-editable.
@@ -58,8 +68,23 @@ is a separate, much bigger piece of work; this is not that.
 
 ## Architecture
 
-- `src/` — the app itself (`main.py` is the entry point, a two-tab Tkinter
-  window: Config and Action).
+- `src/app.py` — entry point: opens the pywebview window (Edge WebView2 on
+  Windows) and wires it to the bridge.
+- `src/bridge.py` — `Api`, exposed to the page as `window.pywebview.api`:
+  one method per button. Slow work runs on a thread and reports back
+  through events (`connections`, `registration`, `busy`, `status`, `log`,
+  `toast`). Tested with pytest (`tests/`, runs in WSL:
+  `.venv/bin/python -m pytest`).
+- `src/summaries.py` — the end-of-run summary text (moved unchanged from
+  the old Tkinter `main.py`).
+- `ui/` — the React + Vite + Tailwind 4 UI. Colour tokens are **copied**
+  from `picaloco_web/src/index.css` (not imported, so the site can't break
+  this build). Outside pywebview it falls back to an in-memory mock
+  backend (`ui/src/lib/mockAgent.ts`), so `cd ui && npm run dev` works in
+  WSL with no FileMaker. On Windows, against the real backend:
+  `set PICALOCO_UI_DEV_URL=http://localhost:5173 && python src\app.py`.
+  Tests: `cd ui && npx vitest run`. On `/mnt/d` the dev server needs
+  `CHOKIDAR_USEPOLLING=1` to see file changes.
 - `vendor/scripts/` — unmodified copies of `filemaker_sync/scripts/{env_secrets,
   filemaker_extract,db_dml_loader,db_sync_manifest,run_incremental_sync,
   upload_images_oci}.py`. Kept unmodified deliberately: re-vendoring a bugfix
@@ -102,8 +127,14 @@ is a separate, much bigger piece of work; this is not that.
   of a portable runtime). This is what the vendored scripts actually run
   under once frozen; the frozen GUI exe itself only bundles what it needs
   in-process (`pyodbc`, `psycopg2`, `dotenv` — not `pandas`/`sqlalchemy`).
-- `build_exe.py` — PyInstaller for the GUI + assembles `dist/PicalocoAgent/`
-  (exe + `runtime/` + `vendor/` + `workers/`).
+- `build_exe.py` — builds `ui/` (needs Node/npm on the build machine only),
+  then PyInstaller for the window (bundling `ui/dist` as `ui_dist`), then
+  assembles `dist/PicalocoAgent/` (exe + `runtime/` + `vendor/` + `workers/`).
+- `installer.iss` — also installs Edge WebView2 when a machine lacks it.
+  Put Microsoft's Evergreen bootstrapper at
+  `assets/MicrosoftEdgeWebview2Setup.exe` before compiling (download:
+  https://go.microsoft.com/fwlink/p/?LinkId=2124703; not committed). If
+  it's missing the installer still compiles, just without that fallback.
 
 ## Secrets
 

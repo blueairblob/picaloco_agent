@@ -34,9 +34,17 @@
 ; a real user lost track of where the installed app was after a normal
 ; install completed; a desktop icon by default is a cheap way to avoid a
 ; repeat, independent of the AV question.
+;
+; 0.3.0: the window is now an Edge WebView2 page (pywebview), not Tkinter.
+; WebView2 ships with Windows 10/11 but can be missing on old or stripped
+; installs, so Microsoft's Evergreen bootstrapper (assets\MicrosoftEdgeWebview2Setup.exe,
+; downloaded from https://go.microsoft.com/fwlink/p/?LinkId=2124703 -- not
+; committed) is bundled and run silently ONLY when WebView2Installed() says
+; it's absent. The bootstrapper itself downloads the runtime, so this needs
+; internet on first install on such a machine.
 
 #define MyAppName "Picaloco Agent"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "RAT / picaloco"
 #define MyAppExeName "PicalocoAgent.exe"
 #define MySourceDir "dist\PicalocoAgent"
@@ -76,6 +84,7 @@ Source: "{#MySourceDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignorev
 Source: "{#MySourceDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MySourceDir}\vendor\*"; DestDir: "{app}\vendor"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MySourceDir}\workers\*"; DestDir: "{app}\workers"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "assets\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist; Check: not WebView2Installed
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -83,6 +92,7 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft Edge WebView2 Runtime..."; Check: not WebView2Installed
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -96,3 +106,23 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: no
 ; any normal Windows app keeping its user settings.
 Type: filesandordirs; Name: "{app}\vendor\config.toml"
 Type: filesandordirs; Name: "{app}\vendor\logs"
+
+[Code]
+const
+  WebView2ClientKey = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function HasRuntimeVersion(RootKey: Integer; SubKey: String): Boolean;
+var
+  Version: String;
+begin
+  Result := RegQueryStringValue(RootKey, SubKey, 'pv', Version)
+            and (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+{ Microsoft's documented detection: a non-empty "pv" under the runtime's
+  EdgeUpdate client key, machine-wide (WOW6432Node) or per-user. }
+function WebView2Installed: Boolean;
+begin
+  Result := HasRuntimeVersion(HKLM, 'SOFTWARE\WOW6432Node\' + WebView2ClientKey)
+         or HasRuntimeVersion(HKCU, 'Software\' + WebView2ClientKey);
+end;
