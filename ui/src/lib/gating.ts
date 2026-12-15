@@ -19,7 +19,7 @@ export function connBadge(c: Connections): 'ok' | 'bad' | 'unknown' {
 }
 
 export function startPage(s: AgentState): Page {
-  return !s.registered && !s.config.fmp_database ? 'connections' : 'sync'
+  return !s.configured && !s.registered ? 'connections' : 'sync'
 }
 
 export function checkDisabledReason(s: AgentState): string | null {

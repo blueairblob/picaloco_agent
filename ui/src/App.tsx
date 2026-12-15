@@ -20,6 +20,17 @@ export default function App() {
     if (store.state && page === null) setPage(startPage(store.state))
   }, [store.state, page])
 
+  if (store.startupError) {
+    return (
+      <div role="alert" className="grid h-full place-items-center p-8 text-center">
+        <div className="max-w-sm">
+          <p className="page-title mb-2 text-lg font-bold">Picaloco Agent couldn't start</p>
+          <p className="text-[13px] text-muted">{store.startupError}</p>
+        </div>
+      </div>
+    )
+  }
+
   if (!store.state || page === null) {
     return <div className="grid h-full place-items-center text-muted">Starting…</div>
   }

@@ -12,6 +12,7 @@ const state: AgentState = {
   version: '0.3.0-dev',
   config: { fmp_database: 'RATcatalogue', fmp_user: 'train', fmp_pwd: '', fmp_dsn: 'rat' },
   theme: 'system',
+  configured: true,
   registered: false,
   storage_access: false,
   busy: false,

@@ -9,6 +9,7 @@ export function fakeState(over: Partial<AgentState> = {}): AgentState {
     version: '0.3.0',
     config: { fmp_database: 'RATcatalogue', fmp_user: 'train', fmp_pwd: 'pw', fmp_dsn: 'rat' },
     theme: 'system',
+    configured: true,
     registered: true,
     storage_access: true,
     busy: false,
@@ -21,6 +22,8 @@ export function fakeStore(over: Partial<AgentStore> = {}, state: Partial<AgentSt
   return {
     state: fakeState(state),
     log: [],
+    logStart: 0,
+    startupError: null,
     status: null,
     toasts: [],
     debug: false,

@@ -17,6 +17,8 @@ export type AgentState = {
   version: string
   config: FmConfig
   theme: Theme
+  /** False until FileMaker details have been saved once on this install. */
+  configured: boolean
   registered: boolean
   storage_access: boolean
   busy: boolean

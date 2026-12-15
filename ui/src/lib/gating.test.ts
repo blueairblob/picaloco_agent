@@ -10,6 +10,7 @@ const base = (over: Partial<AgentState> = {}): AgentState => ({
   version: '0.3.0',
   config: { fmp_database: 'DB', fmp_user: 'u', fmp_pwd: '', fmp_dsn: 'rat' },
   theme: 'system',
+  configured: true,
   registered: true,
   storage_access: true,
   busy: false,
@@ -25,8 +26,9 @@ test('connBadge covers ok / bad / unknown', () => {
 })
 
 test('startPage opens Connections on a fresh install, else Sync', () => {
-  expect(startPage(base({ registered: false, config: { ...base().config, fmp_database: '' } }))).toBe('connections')
+  expect(startPage(base({ registered: false, configured: false }))).toBe('connections')
   expect(startPage(base({ registered: false }))).toBe('sync')
+  expect(startPage(base({ configured: false }))).toBe('sync')
   expect(startPage(base())).toBe('sync')
 })
 

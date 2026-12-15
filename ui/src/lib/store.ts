@@ -10,6 +10,9 @@ export type Toast = { id: number; tone: 'ok' | 'error'; text: string }
 export type Store = {
   state: AgentState | null
   log: string[]
+  /** How many lines have been dropped off the front of log -- gives each line a stable key. */
+  logStart: number
+  startupError: string | null
   status: { tone: Tone; text: string } | null
   toasts: Toast[]
   debug: boolean
@@ -23,10 +26,13 @@ type Action =
   | { type: 'dismiss'; id: number }
   | { type: 'debug'; value: boolean }
   | { type: 'theme'; theme: Theme }
+  | { type: 'startupError'; message: string }
 
 let toastId = 0
 
-export const initialStore: Store = { state: null, log: [], status: null, toasts: [], debug: false, registration: null }
+export const initialStore: Store = {
+  state: null, log: [], logStart: 0, startupError: null, status: null, toasts: [], debug: false, registration: null,
+}
 
 export function reducer(s: Store, a: Action): Store {
   switch (a.type) {
@@ -38,6 +44,8 @@ export function reducer(s: Store, a: Action): Store {
       return { ...s, toasts: s.toasts.filter((t) => t.id !== a.id) }
     case 'debug':
       return { ...s, debug: a.value }
+    case 'startupError':
+      return { ...s, startupError: a.message }
     case 'theme':
       return s.state ? { ...s, state: { ...s.state, theme: a.theme } } : s
     case 'event': {
@@ -53,7 +61,8 @@ export function reducer(s: Store, a: Action): Store {
           return { ...s, status: p }
         case 'log': {
           const log = [...s.log, (p as AgentEvents['log']).line]
-          return { ...s, log: log.length > LOG_LIMIT ? log.slice(log.length - LOG_LIMIT) : log }
+          const drop = Math.max(0, log.length - LOG_LIMIT)
+          return { ...s, log: drop ? log.slice(drop) : log, logStart: s.logStart + drop }
         }
         case 'toast': {
           const t = p as AgentEvents['toast']
@@ -83,11 +92,16 @@ export function useAgent() {
   useEffect(() => {
     const off = onAgentEvent((name, payload) => dispatch({ type: 'event', name, payload }))
     let cancelled = false
-    void agentReady().then(async () => {
+    const load = async () => {
       if (cancelled) return
       const state = await refresh()
       void agent.checkOdbc(state.config.fmp_dsn)
-    })
+    }
+    agentReady({ onLate: () => void load() })
+      .then(load)
+      .catch((e: unknown) => {
+        if (!cancelled) dispatch({ type: 'startupError', message: e instanceof Error ? e.message : String(e) })
+      })
     return () => {
       cancelled = true
       off()

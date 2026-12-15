@@ -53,7 +53,7 @@ export function LogPanel({ store }: { store: AgentStore }) {
           <span className="opacity-60">Output from Check Sync, Sync and Upload Images appears here.</span>
         ) : (
           store.log.map((line, i) => (
-            <div key={i} className={lineClass(line)}>
+            <div key={store.logStart + i} className={lineClass(line)}>
               {line}
             </div>
           ))
