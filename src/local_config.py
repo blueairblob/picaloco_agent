@@ -45,7 +45,10 @@ DEFAULTS = {
     "fmp_pwd": "",
     "fmp_database": "RATcatalogue",  # the FileMaker file name -- ODBC DSN's "Database" setting
     "registration_key": "",  # exchanged for the real DB password -- see target_config.py
+    "theme": "system",  # UI colour theme; one of THEMES (matches picaloco_web's own themes)
 }
+
+THEMES = ("system", "light", "dark", "bespoke")
 
 
 def load() -> dict:
@@ -58,19 +61,25 @@ def load() -> dict:
         return dict(DEFAULTS)
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in data.items() if k in DEFAULTS})
+    if merged.get("theme") not in THEMES:
+        merged["theme"] = DEFAULTS["theme"]
     return merged
 
 
 def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str, fmp_database: str = "",
-         registration_key: str | None = None) -> None:
+         registration_key: str | None = None, theme: str | None = None) -> None:
     # registration_key defaults to whatever's already saved, not "" -- the FileMaker "Save" button
     # and the Activation "Save Key" button are separate actions in the GUI; neither should silently
     # blank out the other's value.
+    # theme follows the same rule: saving FileMaker details must not reset the UI theme.
+    saved = load()
     if registration_key is None:
-        registration_key = load().get("registration_key", "")
+        registration_key = saved.get("registration_key", "")
+    if theme is None:
+        theme = saved.get("theme", DEFAULTS["theme"])
     data = {
         "fmp_dsn": fmp_dsn, "fmp_user": fmp_user, "fmp_pwd": fmp_pwd, "fmp_database": fmp_database,
-        "registration_key": registration_key,
+        "registration_key": registration_key, "theme": theme,
     }
     config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -78,6 +87,14 @@ def save(fmp_dsn: str, fmp_user: str, fmp_pwd: str, fmp_database: str = "",
 def save_registration_key(registration_key: str) -> None:
     cfg = load()
     save(cfg["fmp_dsn"], cfg["fmp_user"], cfg["fmp_pwd"], cfg["fmp_database"], registration_key)
+
+
+def save_theme(theme: str) -> None:
+    if theme not in THEMES:
+        raise ValueError(f"Unknown theme {theme!r}; expected one of {', '.join(THEMES)}")
+    cfg = load()
+    save(cfg["fmp_dsn"], cfg["fmp_user"], cfg["fmp_pwd"], cfg["fmp_database"],
+         cfg["registration_key"], theme)
 
 
 def is_configured() -> bool:
