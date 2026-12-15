@@ -32,6 +32,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Optional
 
+import summaries
 from version import __version__
 
 Emit = Callable[[str, dict], None]
@@ -198,3 +199,106 @@ class Api:
             })
         self._spawn(work)
         return {"status": "checking", "message": "Checking key..."}
+
+    # ------------------------------------------------------------ actions
+    _ACTIONS = {"check": "Check Sync", "sync": "Sync", "upload": "Upload Images"}
+
+    def run_action(self, kind: str, debug: bool) -> dict:
+        """Check Sync / Sync / Upload Images. Same guards, log lines and
+        status wording as the old main.py's _run_action()."""
+        label = self._ACTIONS.get(kind)
+        if label is None:
+            return {"started": False, "reason": f"Unknown action {kind!r}."}
+        cfg_mod = self._d.local_config
+        if not cfg_mod.is_configured() or not cfg_mod.load()["fmp_database"].strip():
+            return {"started": False, "reason": "Set and save your FileMaker details first."}
+        if kind == "upload" and not self._d.target_config.has_storage_access():
+            return {"started": False,
+                    "reason": "No registration key set and this build has no Storage access "
+                              "baked in — set a registration key on the Registration page."}
+        with self._lock:
+            if self._busy:
+                return {"started": False, "reason": "Already running."}
+            self._busy = True
+
+        debug = bool(debug)
+        runner = self._d.sync_runner
+        if kind == "upload":
+            run_fn = lambda on_line: runner.run_upload_images(on_line=on_line, debug=debug)
+            summarize = summaries.summarize_upload
+        else:
+            dry_run = kind == "check"
+            run_fn = lambda on_line: runner.run_sync(dry_run, on_line=on_line, debug=debug)
+            summarize = summaries.summarize_sync
+
+        self._emit("busy", {"busy": True, "label": label})
+        self._emit("status", {"tone": "running", "text": f"⏳ Running {label}..."})
+        self._log(f"--- {label} starting ---")
+
+        def work():
+            lines: list[str] = []
+
+            def capture(line: str) -> None:
+                lines.append(line)
+                self._log(line)
+            try:
+                # Resolving the password can mean a network call (the
+                # activation gate), so it happens here, off the UI thread.
+                ok, detail = self._d.target_config.ensure_password()
+                if not ok:
+                    self._log(f"ERROR: {detail}")
+                    self._status("error", f"✗ {label} failed — {detail}")
+                    return
+                code = run_fn(capture)
+                self._log(f"--- finished (exit {code}) ---")
+                if code == 0:
+                    self._status("ok", f"✓ {summarize(lines)}")
+                else:
+                    self._status("error", f"✗ {label} failed (exit {code}) — see Output below")
+            except Exception as e:
+                self._log(f"ERROR: {e}")
+                self._status("error", f"✗ {label} failed — see Output below")
+            finally:
+                with self._lock:
+                    self._busy = False
+                self._emit("busy", {"busy": False})
+        try:
+            self._spawn(work)
+        except Exception:
+            with self._lock:
+                self._busy = False
+            self._emit("busy", {"busy": False})
+            raise
+        return {"started": True}
+
+    def _log(self, line: str) -> None:
+        self._emit("log", {"line": line})
+
+    def _status(self, tone: str, text: str) -> None:
+        self._emit("status", {"tone": tone, "text": text})
+
+    # -------------------------------------------------------- image cache
+    def image_cache_stats(self) -> dict:
+        count, total_bytes = self._d.sync_runner.image_cache_stats()
+        return {"count": int(count), "mb": int(f"{total_bytes / (1024 * 1024):.0f}")}
+
+    def clear_image_cache(self) -> None:
+        mb = self.image_cache_stats()["mb"]
+
+        def work():
+            try:
+                self._d.sync_runner.clear_image_cache()
+                self._emit("toast", {"tone": "ok", "text": f"Freed {mb} MB."})
+            except Exception as e:
+                self._emit("toast", {"tone": "error", "text": f"Failed: {e}"})
+        self._spawn(work)
+
+    def open_export_folder(self) -> dict:
+        # Where the image cache AND any rejects_*.xlsx report land.
+        folder = self._d.local_config.config_dir() / "export"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self._d.open_folder(folder)
+        except Exception as e:
+            return {"ok": False, "message": f"Couldn't open {folder}: {e}"}
+        return {"ok": True}
