@@ -100,6 +100,9 @@ class Api:
                 "fmp_dsn": cfg["fmp_dsn"] or self._d.local_config.DSN_NAME,
             },
             "theme": cfg["theme"],
+            # False until FileMaker details have been saved once on this install --
+            # load() fills in defaults (e.g. RATcatalogue), so the values can't tell.
+            "configured": self._d.local_config.config_path().exists(),
             "registered": bool(self._d.target_config.has_credential_source()),
             "storage_access": bool(self._d.target_config.has_storage_access()),
             "busy": self._busy,

@@ -111,3 +111,10 @@ def test_set_theme_valid_and_invalid():
     assert local_config.load()["theme"] == "dark"
     r = api.set_theme("neon")
     assert r["ok"] is False and "neon" in r["message"]
+
+
+def test_fresh_install_is_not_configured():
+    api, _, _ = make_api()
+    assert api.get_state()["configured"] is False
+    api.save_config("RATcatalogue", "train", "", "rat")
+    assert api.get_state()["configured"] is True

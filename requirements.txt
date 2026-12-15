@@ -9,4 +9,4 @@ requests
 tqdm
 pillow
 openpyxl
-pywebview
+pywebview==6.2.1  # readiness detection in ui/src/lib/agent.ts was checked against this version
