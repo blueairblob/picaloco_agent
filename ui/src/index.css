@@ -125,3 +125,9 @@ body {
   --color-log-ok: var(--log-ok);
   --radius-card: var(--radius);
 }
+
+/* Bespoke echoes ratrust.org's maroon titles. */
+:root[data-theme='bespoke'] .page-title,
+:root[data-theme='bespoke'] .app-title {
+  color: var(--accent);
+}

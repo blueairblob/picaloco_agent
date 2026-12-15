@@ -11,5 +11,9 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
     globals: true,
+    // The repo lives on a Windows drive mounted into WSL (/mnt/d), where cold worker start-up is
+    // slow enough to hit vitest's worker timeout when several start at once.
+    fileParallelism: false,
+    isolate: false,
   },
 })
