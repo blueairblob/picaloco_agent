@@ -10,3 +10,7 @@ vendor/logs/
 build/
 dist/
 *.spec
+.superpowers/
+ui/node_modules/
+ui/dist/
+assets/*.exe

@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+/* Colour tokens copied verbatim from picaloco_web/src/index.css so the agent looks like the
+   website it's downloaded from. Copied, not imported: a change to the site must never break
+   the agent's build. If the site's palette changes, re-copy these blocks. */
+
+:root {
+  --background: #f8f9fa;
+  --foreground: #1f2937;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --surface: #ffffff;
+  --accent: #4f46e5;
+  --accent-foreground: #ffffff;
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --radius: 1rem;
+  color-scheme: light dark;
+
+  /* Agent-only: the log panel, and the sidebar's active-item tint (= the site's --sidebar-accent). */
+  --log-bg: #0c0e12;
+  --log-fg: #cbd5e1;
+  --log-ok: #4ade80;
+  --nav-active: color-mix(in srgb, var(--surface) 88%, var(--accent));
+}
+
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+:root[data-theme='bespoke'] { color-scheme: light; }
+
+/* System preference applies unless the user has explicitly picked a theme (data-theme). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --background: #111318;
+    --foreground: #e5e7eb;
+    --muted: #9ca3af;
+    --border: #2a2d36;
+    --surface: #191c22;
+    --accent: #818cf8;
+    --accent-foreground: #111318;
+    --success: #4ade80;
+    --warning: #fbbf24;
+    --danger: #f87171;
+  }
+}
+
+/* An explicit choice always wins, in both directions. */
+:root[data-theme='dark'] {
+  --background: #111318;
+  --foreground: #e5e7eb;
+  --muted: #9ca3af;
+  --border: #2a2d36;
+  --surface: #191c22;
+  --accent: #818cf8;
+  --accent-foreground: #111318;
+  --success: #4ade80;
+  --warning: #fbbf24;
+  --danger: #f87171;
+}
+
+:root[data-theme='light'] {
+  --background: #f8f9fa;
+  --foreground: #1f2937;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --surface: #ffffff;
+  --accent: #4f46e5;
+  --accent-foreground: #ffffff;
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+}
+
+/* Bespoke: matches the client's own site (ratrust.org) -- cream page (#feebcf), maroon (#800000)
+   for the nav bar and title, black serif text. All pairs checked at >= 4.5:1 contrast. */
+:root[data-theme='bespoke'] {
+  --background: #feebcf;
+  --foreground: #1c1410;
+  --muted: #6b4a3a;
+  --border: #e3c49c;
+  --surface: #fff7ea;
+  --accent: #800000;
+  --accent-foreground: #feebcf;
+  --success: #2f6b2f;
+  --warning: #9a5b00;
+  --danger: #b42318;
+  --log-bg: #2a1a14;
+  --log-fg: #f3dfc4;
+  --log-ok: #b7d99b;
+}
+
+:root[data-theme='bespoke'] body {
+  font-family: 'Times New Roman', Times, Georgia, serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-surface: var(--surface);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-nav-active: var(--nav-active);
+  --color-log-bg: var(--log-bg);
+  --color-log-fg: var(--log-fg);
+  --color-log-ok: var(--log-ok);
+  --radius-card: var(--radius);
+}
+
+/* Bespoke echoes ratrust.org's maroon titles. */
+:root[data-theme='bespoke'] .page-title,
+:root[data-theme='bespoke'] .app-title {
+  color: var(--accent);
+}
+
+@keyframes slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}

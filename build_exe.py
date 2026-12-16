@@ -4,7 +4,11 @@ build_exe.py -- builds the distributable picaloco_agent.
 Two genuinely different things get bundled, for a reason (see
 src/sync_runner.py's module docstring for the full explanation):
 
-1. PyInstaller freezes src/main.py -- the GUI itself -- into PicalocoAgent.exe
+0. ui/ (React + Vite) is built to ui/dist first -- needs Node/npm on the
+   BUILD machine only; the installed app has no Node at run time. The built
+   files are bundled as data (ui_dist/, under _internal/) and shown by
+   pywebview in an Edge WebView2 window (see src/app.py).
+1. PyInstaller freezes src/app.py -- the window + bridge -- into PicalocoAgent.exe
    plus a sibling _internal/ folder (--onedir, not --onefile -- see below).
    It needs pyodbc/psycopg2/dotenv baked in (Test FileMaker/Test Supabase run
    in-process), but deliberately NOT pandas/sqlalchemy -- those are only used
@@ -44,6 +48,7 @@ closes the issue.
 """
 import PyInstaller.__main__
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -51,6 +56,17 @@ REPO_ROOT = Path(__file__).resolve().parent
 BUILD_DIR = REPO_ROOT / "build"
 RUNTIME_DIR = BUILD_DIR / "runtime"
 DIST_APP_DIR = REPO_ROOT / "dist" / "PicalocoAgent"
+UI_DIR = REPO_ROOT / "ui"
+UI_DIST = UI_DIR / "dist"
+
+
+def build_ui():
+    """npm ci + npm run build in ui/. shell=True so Windows finds npm.cmd."""
+    print("Building the UI (ui/ -> ui/dist)...")
+    subprocess.run("npm ci", cwd=UI_DIR, shell=True, check=True)
+    subprocess.run("npm run build", cwd=UI_DIR, shell=True, check=True)
+    if not (UI_DIST / "index.html").exists():
+        raise SystemExit("ui/dist missing -- is Node installed?")
 
 
 def build_gui_exe():
@@ -58,7 +74,7 @@ def build_gui_exe():
         raise SystemExit(f"{RUNTIME_DIR} doesn't exist -- build the embeddable runtime first (see README).")
 
     args = [
-        str(REPO_ROOT / "src" / "main.py"),
+        str(REPO_ROOT / "src" / "app.py"),
         "--name=PicalocoAgent",
         "--onedir",
         "--windowed",
@@ -66,6 +82,13 @@ def build_gui_exe():
         "--hidden-import=pyodbc",
         "--hidden-import=psycopg2",
         "--hidden-import=dotenv",
+        # pywebview's Windows backend (Edge WebView2 via pythonnet).
+        "--hidden-import=webview",
+        "--hidden-import=clr_loader",
+        "--hidden-import=pythonnet",
+        "--collect-all=webview",
+        # The built React UI; lands in _internal/ui_dist (= sys._MEIPASS/ui_dist).
+        "--add-data", f"{UI_DIST}{';' if sys.platform == 'win32' else ':'}ui_dist",
         "--clean",
         "--noconfirm",
         "--distpath", str(REPO_ROOT / "dist" / "_pyinstaller"),
@@ -109,6 +132,7 @@ def assemble_dist():
 
 
 if __name__ == "__main__":
+    build_ui()
     build_gui_exe()
     assemble_dist()
     print("\nDone. Next: run the Inno Setup script (installer.iss) to produce the .exe installer.")
