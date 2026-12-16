@@ -46,7 +46,6 @@ specifically, this alone won't clear it; check Norton's own
 History/Quarantine for the actual detection name before assuming this
 closes the issue.
 """
-import PyInstaller.__main__
 import shutil
 import subprocess
 import sys
@@ -58,6 +57,31 @@ RUNTIME_DIR = BUILD_DIR / "runtime"
 DIST_APP_DIR = REPO_ROOT / "dist" / "PicalocoAgent"
 UI_DIR = REPO_ROOT / "ui"
 UI_DIST = UI_DIR / "dist"
+PYI_WORK_DIR = BUILD_DIR / "pyinstaller_work"
+
+# Modules that must never be frozen into a distributed exe. src/_secret.py holds
+# the real picaloco_agent DB password for local dev runs; a build made on a
+# machine that has it would otherwise bundle it (PyInstaller follows the
+# `from _secret import ...` in target_config.py), and anyone could extract it
+# from the installer. This happened once (v0.3.0-rc1, deleted 2026-12-16).
+NEVER_BUNDLE = ("_secret",)
+
+
+def bundled_secrets(work_dir: Path) -> list[str]:
+    """Names from NEVER_BUNDLE listed in the tables of what actually ships
+    (PYZ = frozen modules, PKG/COLLECT = files in the exe and _internal/)
+    under work_dir. Analysis-*.toc is skipped on purpose: it also holds the
+    --exclude-module list, where the name appearing is the good case.
+    Empty list = clean."""
+    found = set()
+    shipped = [t for pat in ("PYZ-*.toc", "PKG-*.toc", "COLLECT-*.toc")
+               for t in work_dir.glob(f"**/{pat}")]
+    for toc in shipped:
+        text = toc.read_text(encoding="utf-8", errors="replace")
+        for name in NEVER_BUNDLE:
+            if f"'{name}'" in text:
+                found.add(name)
+    return sorted(found)
 
 
 def build_ui():
@@ -87,16 +111,22 @@ def build_gui_exe():
         "--hidden-import=clr_loader",
         "--hidden-import=pythonnet",
         "--collect-all=webview",
+        *[f"--exclude-module={m}" for m in NEVER_BUNDLE],
         # The built React UI; lands in _internal/ui_dist (= sys._MEIPASS/ui_dist).
         "--add-data", f"{UI_DIST}{';' if sys.platform == 'win32' else ':'}ui_dist",
         "--clean",
         "--noconfirm",
         "--distpath", str(REPO_ROOT / "dist" / "_pyinstaller"),
-        "--workpath", str(BUILD_DIR / "pyinstaller_work"),
+        "--workpath", str(PYI_WORK_DIR),
         "--specpath", str(BUILD_DIR),
     ]
     print("Building PicalocoAgent.exe with PyInstaller...")
+    import PyInstaller.__main__
     PyInstaller.__main__.run(args)
+    leaked = bundled_secrets(PYI_WORK_DIR)
+    if leaked:
+        raise SystemExit(f"REFUSING TO SHIP: {leaked} got bundled into the exe. "
+                         "Do not distribute anything from dist/.")
 
 
 def assemble_dist():
