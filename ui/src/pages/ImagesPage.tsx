@@ -32,7 +32,7 @@ export function ImagesPage({ store }: { store: AgentStore }) {
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const uploadReason =
     syncDisabledReason(s) ??
-    (s.storage_access ? null : 'No registration key set and this build has no Storage access baked in.')
+    (s.storage_access ? null : 'No registration key set — enter one on the Registration page.')
 
   const askUpload = () =>
     setConfirm({ title: 'Upload Images', body: UPLOAD_CONFIRM, label: 'Start now', run: () => void startAction(store, 'upload') })

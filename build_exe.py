@@ -10,8 +10,8 @@ src/sync_runner.py's module docstring for the full explanation):
    pywebview in an Edge WebView2 window (see src/app.py).
 1. PyInstaller freezes src/app.py -- the window + bridge -- into PicalocoAgent.exe
    plus a sibling _internal/ folder (--onedir, not --onefile -- see below).
-   It needs pyodbc/psycopg2/dotenv baked in (Test FileMaker/Test Supabase run
-   in-process), but deliberately NOT pandas/sqlalchemy -- those are only used
+   It needs pyodbc/dotenv baked in (Test FileMaker runs in-process; Test Supabase is an
+   HTTPS call through vendor/scripts/agent_api_client.py), but deliberately NOT pandas/sqlalchemy -- those are only used
    inside the vendored scripts, which never run inside this frozen exe at all.
 2. build/runtime/ -- a real, separate, portable Python (the official
    "embeddable package"), with pyodbc/psycopg2-binary/pandas/sqlalchemy/
@@ -93,18 +93,19 @@ def build_ui():
         raise SystemExit("ui/dist missing -- is Node installed?")
 
 
-def build_gui_exe():
-    if not RUNTIME_DIR.exists():
-        raise SystemExit(f"{RUNTIME_DIR} doesn't exist -- build the embeddable runtime first (see README).")
-
-    args = [
+def pyinstaller_args() -> list[str]:
+    return [
         str(REPO_ROOT / "src" / "app.py"),
         "--name=PicalocoAgent",
         "--onedir",
         "--windowed",
         "--paths", str(REPO_ROOT / "src"),
         "--hidden-import=pyodbc",
-        "--hidden-import=psycopg2",
+        # target_config loads vendor/scripts/agent_api_client.py by path at run time, so
+        # PyInstaller can't see its imports: bundle the stdlib modules it uses.
+        "--hidden-import=urllib.request",
+        "--hidden-import=urllib.error",
+        "--hidden-import=json",
         "--hidden-import=dotenv",
         # pywebview's Windows backend (Edge WebView2 via pythonnet).
         "--hidden-import=webview",
@@ -120,6 +121,13 @@ def build_gui_exe():
         "--workpath", str(PYI_WORK_DIR),
         "--specpath", str(BUILD_DIR),
     ]
+
+
+def build_gui_exe():
+    if not RUNTIME_DIR.exists():
+        raise SystemExit(f"{RUNTIME_DIR} doesn't exist -- build the embeddable runtime first (see README).")
+
+    args = pyinstaller_args()
     print("Building PicalocoAgent.exe with PyInstaller...")
     import PyInstaller.__main__
     PyInstaller.__main__.run(args)

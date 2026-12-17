@@ -1,20 +1,20 @@
 """
-sync_runner.py — drives vendor/scripts/run_incremental_sync.py exactly as-is
-(no modifications to that script), the same way filemaker_sync's own GUI
+sync_runner.py — drives vendor/scripts/run_api_sync.py (sync over the agent API, no
+database access from this PC) and the image scripts, the same way filemaker_sync's own GUI
 drives its scripts: a subprocess, not an import, since these scripts rely on
 module-level globals set up through their own __main__ block.
 
-Regenerates vendor/config.toml from local_config (FMP side) + target_config
-(hardcoded oci side) before every run, so the vendored scripts always see a
-config.toml identical in shape to filemaker_sync's own -- only the values
-differ (the scoped picaloco_agent role instead of the migration superuser).
+Regenerates vendor/config.toml from local_config (FMP side) before every run, in
+filemaker_sync's config shape. Its target section has names only -- no host, user or
+password: the scripts reach the server through the agent API (RAT_SYNC_MODE=api, see
+target_config.script_env()).
 
 FROZEN-APP NOTE (why this isn't just `sys.executable`): a PyInstaller-frozen
 exe is not a general-purpose Python interpreter -- `sys.executable` inside
 one points at the frozen exe itself, which can't be handed an arbitrary
 .py path to run (there's no separate interpreter to invoke). Worse,
-run_incremental_sync.py's OWN internal subprocess calls (to
-filemaker_extract.py/db_dml_loader.py) use `sys.executable` too, so even a
+run_api_sync.py's OWN internal subprocess calls (to
+filemaker_extract.py/upload_images_oci.py) use `sys.executable` too, so even a
 self-relaunch trick on this one call wouldn't fix those nested ones.
 
 The fix: ship a real, separate, redistributable Python (the official
@@ -23,7 +23,7 @@ sqlalchemy/tomli/python-dotenv installed into it -- see build_exe.py) as
 plain files alongside the installed .exe, and always launch the vendored
 scripts through THAT interpreter, never through sys.executable when frozen.
 Since sys.executable inside a script run by a real interpreter correctly
-reflects that interpreter's own path, run_incremental_sync.py's nested
+reflects that interpreter's own path, run_api_sync.py's nested
 subprocess calls work correctly with zero modification to the vendored
 scripts.
 
@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
-from target_config import TARGET
+import target_config
 from paths import app_dir
 import local_config
 
@@ -72,21 +72,16 @@ name = ["fmp", "FileMaker Pro"]
 schema = ["FileMaker_Tables", "FileMaker_Fields", "FileMaker_BaseTableFields"]
 
 [database.target]
-dt = "%Y%m%d %H:%M:%S"
-type = "url"
+# Sync goes through the agent API (run_api_sync.py, RAT_SYNC_MODE=api): this PC has no
+# database access. Only the schema names are still read by the vendored scripts.
 schema = ["rat_migration", "rat"]
 mig_schema = 0
 tgt_schema = 1
-default_migration_user = "picaloco_agent"
 active_profile = "oci"
 
 [database.target.oci]
-name = ["oci", "Self-hosted Supabase (OCI/Tailscale)"]
-host = "{tgt_host}"
-dbname = "{tgt_dbname}"
-user = "{tgt_user}"
-pwd = "Ref env: PICALOCO_AGENT_DB_PWD (resolved via RAT_TARGET_PWD_OCI at run time)"
-port = "{tgt_port}"
+# Name only: filemaker_extract.py logs it. No host, user or password -- there is none.
+name = ["oci", "Picaloco server (agent API, no database access)"]
 
 [storage]
 # oci's Supabase Storage -- upload_images_oci.py has no --target-profile of
@@ -159,7 +154,7 @@ def _toml_escape(s: str) -> str:
 def write_config() -> None:
     """Regenerates vendor/config.toml with the REAL FileMaker password, not
     a placeholder -- nested subprocess calls the vendored scripts make to
-    each other (e.g. run_incremental_sync.py's own calls to
+    each other (e.g. run_api_sync.py's own calls to
     filemaker_extract.py) read it from config.toml, not from any --pwd CLI
     arg passed at this top level. Harmless only by coincidence so far since
     the 'train' account has no password; a real FMP password would have
@@ -172,8 +167,6 @@ def write_config() -> None:
         CONFIG_TEMPLATE.format(
             fmp_dsn=fmp["fmp_dsn"], fmp_user=fmp["fmp_user"],
             fmp_pwd=_toml_escape(fmp["fmp_pwd"]),
-            tgt_host=TARGET["host"], tgt_dbname=TARGET["dbname"],
-            tgt_user=TARGET["user"], tgt_port=TARGET["port"],
             export_path=str(export_dir).replace("\\", "/"),
         ),
         encoding="utf-8",
@@ -181,14 +174,12 @@ def write_config() -> None:
 
 
 def _base_env() -> dict:
-    env = dict(os.environ)
-    env["RAT_TARGET_PWD_OCI"] = TARGET["pwd"]
-    # Storage access for upload_images_oci.py, same two-path precedence as
-    # target_config.py's own docstring: a configured registration key takes
-    # the relay path there (RAT_AGENT_REGISTRATION_KEY), service_key below
-    # is the dev-fallback that path is checked before falling back to.
-    env["RAT_AGENT_REGISTRATION_KEY"] = local_config.load().get("registration_key", "").strip()
-    env["RAT_OCI_SERVICE_KEY"] = TARGET["service_key"]
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RAT_TARGET_PWD", "RAT_TARGET_PWD_OCI", "RAT_OCI_SERVICE_KEY",
+                        "PICALOCO_AGENT_DB_PWD", "PICALOCO_AGENT_SERVICE_KEY")}
+    # API mode: the scripts reach the server only through the agent API and the Storage
+    # relay, with the registration key. No database password or service key exists here.
+    env.update(target_config.script_env())
     # The bundled runtime must never resolve packages from outside its own
     # Lib/site-packages (confirmed live: pip silently "already satisfies"
     # from the machine's per-user site-packages otherwise) -- irrelevant
@@ -214,7 +205,7 @@ def _run_worker(cmd: list[str], on_line: Optional[Callable[[str], None]] = None)
 
 
 def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None, debug: bool = False) -> int:
-    """Runs vendor/scripts/run_incremental_sync.py. debug forwards --debug,
+    """Runs vendor/scripts/run_api_sync.py (sync over the agent API). debug forwards --debug,
     which that script passes on to every filemaker_extract.py subprocess call
     it makes -- including its own per-record image step -- raising their log
     level and un-suppressing their normally-hidden per-image progress bars."""
@@ -222,8 +213,7 @@ def run_sync(dry_run: bool, on_line: Optional[Callable[[str], None]] = None, deb
     write_config()
 
     cmd = [
-        worker_python(), str(SCRIPTS_DIR / "run_incremental_sync.py"),
-        "--target-profile", "oci",
+        worker_python(), str(SCRIPTS_DIR / "run_api_sync.py"),
         "--dsn", fmp["fmp_dsn"], "--user", fmp["fmp_user"], "--pwd", fmp["fmp_pwd"],
         "--user-id", "picaloco-agent",
     ]
@@ -238,8 +228,8 @@ def run_upload_images(on_line: Optional[Callable[[str], None]] = None, debug: bo
     """GAP-SCOPED, not a full-catalog walk (changed 2026-09-09 -- see git log
     for the prior full-scan version and why it existed). Four steps:
 
-      1. upload_images_oci.py --list-missing -- a Postgres query against
-         rat.catalog plus a Storage bucket listing, diffed to find exactly
+      1. upload_images_oci.py --list-missing -- rat.catalog's image_nos read
+         through the agent API plus a Storage bucket listing, diffed to find exactly
          which image_nos don't have an object in oci's Storage yet. No
          FileMaker/ODBC involved at all. On a healthy system this is just
          the permanently-quarantined InvalidKey rows (see that script's

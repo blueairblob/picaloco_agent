@@ -251,6 +251,13 @@ def log_reject(cfg: dict, target_profile: str | None = None, *, source_script: s
     at the failure point, even if partial (a raw pandas row dict, a partial
     parse, etc); default=str is kept as a final safety net for anything
     _json_safe()'s isinstance checks miss."""
+    if api_mode():
+        # A volunteer PC syncing over the REST API has no database access: trying would wait
+        # out a 30 s connect timeout per row. Rejects are still in the local .xlsx reports, and
+        # the server-side worker logs its own.
+        print(f"(reject_log: API mode, not written to the database: {source_script} {stage} "
+              f"{severity} {_str_or_none(image_no) or ''})", file=sys.stderr)
+        return
     own_conn = conn is None
     try:
         if own_conn:
@@ -277,6 +284,11 @@ def log_reject(cfg: dict, target_profile: str | None = None, *, source_script: s
                 pass
 
 
+def api_mode() -> bool:
+    """True when this process syncs through the agent REST API (RAT_SYNC_MODE=api)."""
+    return os.environ.get("RAT_SYNC_MODE", "").strip().lower() == "api"
+
+
 def log_crash(source_script: str, config_path: str = "config.toml",
               target_profile: str | None = None, run_id: str | None = None) -> None:
     """Call this from a top-level `except Exception:` block, right before
@@ -288,6 +300,10 @@ def log_crash(source_script: str, config_path: str = "config.toml",
     suppresses the caller's own re-raise."""
     import traceback
     tb = traceback.format_exc()
+    if api_mode():
+        print(f"(reject_log: API mode, crash not written to the database: {source_script})",
+              file=sys.stderr)
+        return
     try:
         cfg = load_config(config_path)
     except Exception as e:

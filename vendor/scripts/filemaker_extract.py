@@ -30,6 +30,8 @@ from time import time
 import logging
 from datetime import datetime
 import re
+import json
+import numpy as np
 from pathlib import Path
 import tomli
 try:
@@ -245,6 +247,45 @@ def df_to_sql_bulk_insert(df: pd.DataFrame, table: str, postgres_version=None, h
         query = f"{values}"
        
     return query
+
+# --out-jsonl (set by get_args): write staging rows as JSON lines instead of a target DB.
+out_jsonl = None
+
+
+def _json_value(val):
+    """One cell as a JSON value, following format_value()'s rules so the row lands in
+    staging exactly as the SQL path lands it: missing -> null, numbers stay numbers,
+    everything else is its str() (Timestamps included). Text is kept byte-exact; unlike
+    the SQL path there is no E'...' escaping to get wrong."""
+    if val is None or (not isinstance(val, (list, dict)) and pd.isna(val)):
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return int(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return float(val)
+    return str(val)
+
+
+def row_to_json_values(df: pd.DataFrame, table: str = '') -> list:
+    """DataFrame rows as JSON-safe dicts, with the same per-table adjustment
+    df_to_sql_bulk_insert() makes (ratcatalogue's picture := image_no unless blank)."""
+    df = df.copy()
+    if table == 'ratcatalogue' and 'picture' in df.columns and 'image_no' in df.columns:
+        df['picture'] = df.apply(lambda x: x['image_no'] if x['image_no'] != '' else x['picture'], axis=1)
+    cols = list(df.columns)
+    return [{c: _json_value(v) for c, v in zip(cols, row)} for row in df.itertuples(index=False, name=None)]
+
+
+def write_jsonl_rows(path, df: pd.DataFrame, table: str) -> int:
+    """Append one {"table", "row"} JSON line per row to path. Returns rows written."""
+    rows = row_to_json_values(df, table)
+    with open(path, 'a', encoding='utf-8', newline='\n') as f:
+        for row in rows:
+            f.write(json.dumps({"table": table, "row": row}, ensure_ascii=False) + "\n")
+    return len(rows)
+
 
 def get_db_connect(db, dsn=True):
 
@@ -468,6 +509,12 @@ def get_table_data(tab: str, actions: dict, sql: str=None, params=None, rows: st
 
                         for sub_df in tqdm(pd.read_sql(sql, cn, index_col = None, coerce_float = False, chunksize = chunk, parse_dates = date_cols, params = params), total = prop_cnt, desc = f"{tab} Query"):
                             chunk_cnt += 1
+                            if out_jsonl:
+                                # API-mode sync: rows go to a JSON-lines file for the agent to
+                                # upload; no target DB, no generated SQL.
+                                ins_cnt += write_jsonl_rows(out_jsonl, sub_df, tab)
+                                header_req = False
+                                continue
                             # Images are being ignored here
                             tab_dat[tab]['dml'] = df_to_sql_bulk_insert(sub_df, tab, postgres_version, header_req)
                                 
@@ -1306,6 +1353,10 @@ def get_args ():
                         "scopes ratcatalogue's DML and --get-images' blob query to exactly these rows "
                         "(incremental-sync delta); other tables still get a full extract. Ignores "
                         "--max-rows if both are set.")
+    parser.add_argument("--out-jsonl", type=str, help="With --db-exp --dml: write the extracted staging "
+                        "rows to this JSON-lines file ({\"table\", \"row\"} per line) instead of a target "
+                        "database. Opens no target connection; --ddl and --del-data are ignored. Used by "
+                        "run_api_sync.py, which uploads the rows over HTTPS.")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     
     try:
@@ -1380,6 +1431,11 @@ if __name__ == "__main__":
     
     # Export Requirements based on args and config
     exp_req = {'dest': { 'fn': fn_exp, 'db': db_exp }, 'type': { 'ddl': ddl, 'dml': dml }, 'reset': {'data': del_data,'ddl': del_db}, 'fmt': fn_fmt } # type: ignore
+    if out_jsonl:
+        # Rows go to the JSON-lines file only: never a target DB or SQL file. --ddl still
+        # runs against an in-memory engine so date columns are parsed exactly as before.
+        exp_req['dest'] = {'fn': False, 'db': False}
+        exp_req['reset'] = {'data': False, 'ddl': False}
     
     # Check File systems
     logger.debug(f"cur_pth = {cur_pth}, scr_pth = {pth}")
@@ -1429,8 +1485,13 @@ if __name__ == "__main__":
        
     # Target Db
     try:
+        if out_jsonl:
+            open(out_jsonl, 'w', encoding='utf-8').close()  # start a fresh file
+            cn_tgt = create_engine('sqlite://')  # only for pandas' DDL type inference
+            postgres_version = None
+            get_table_data_set()
         # Database Target dependent    
-        if db_exp or del_data:
+        elif db_exp or del_data:
             dbt_name = dbt[active_profile].get('dbname') or dbt[active_profile].get('dsn')
             engine = get_db_connection(dbt)
             with engine as cn_tgt:

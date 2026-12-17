@@ -6,6 +6,9 @@ import pytest
 SRC = Path(__file__).resolve().parent.parent / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+VENDOR_SCRIPTS = SRC.parent / "vendor" / "scripts"
+if str(VENDOR_SCRIPTS) not in sys.path:
+    sys.path.append(str(VENDOR_SCRIPTS))
 
 
 @pytest.fixture(autouse=True)

@@ -88,7 +88,7 @@ def test_save_registration_key_empty_clears():
 def test_save_registration_key_bad():
     target = SimpleNamespace(has_credential_source=lambda: True,
                              has_storage_access=lambda: True,
-                             ensure_password=lambda force=False: (False, "revoked"))
+                             check_key=lambda: (False, "revoked"))
     api, rec, _ = make_api(target_config=target)
     r = api.save_registration_key(" K ")
     assert r == {"status": "checking", "message": "Checking key..."}
@@ -99,7 +99,7 @@ def test_save_registration_key_bad():
 def test_save_registration_key_good():
     target = SimpleNamespace(has_credential_source=lambda: True,
                              has_storage_access=lambda: True,
-                             ensure_password=lambda force=False: (True, ""))
+                             check_key=lambda: (True, ""))
     api, rec, _ = make_api(target_config=target)
     api.save_registration_key("K")
     assert rec.of("registration")[-1] == {"ok": True, "message": "✓ Key accepted.", "registered": True}

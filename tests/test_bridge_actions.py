@@ -19,7 +19,7 @@ def runner(**kw):
 def target(storage=True, pw=(True, "")):
     return SimpleNamespace(has_credential_source=lambda: True,
                            has_storage_access=lambda: storage,
-                           ensure_password=lambda force=False: pw)
+                           check_key=lambda: pw)
 
 
 def test_run_sync_event_sequence():
@@ -102,8 +102,7 @@ def test_upload_requires_storage_access():
     api, _, _ = make_api(target_config=target(storage=False))
     assert api.run_action("upload", False) == {
         "started": False,
-        "reason": "No registration key set and this build has no Storage access baked in — "
-                  "set a registration key on the Registration page."}
+        "reason": "No registration key set — enter one on the Registration page."}
 
 
 def test_upload_runs_and_summarises():

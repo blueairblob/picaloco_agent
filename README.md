@@ -126,7 +126,7 @@ is a separate, much bigger piece of work; this is not that.
   the build machine's own per-user site-packages, defeating the entire point
   of a portable runtime). This is what the vendored scripts actually run
   under once frozen; the frozen GUI exe itself only bundles what it needs
-  in-process (`pyodbc`, `psycopg2`, `dotenv` — not `pandas`/`sqlalchemy`).
+  in-process (`pyodbc`, `dotenv`; Test Supabase is an HTTPS call — not `psycopg2`/`pandas`/`sqlalchemy`).
 - `build_exe.py` — builds `ui/` (needs Node/npm on the build machine only),
   then PyInstaller for the window (bundling `ui/dist` as `ui_dist`), then
   assembles `dist/PicalocoAgent/` (exe + `runtime/` + `vendor/` + `workers/`).

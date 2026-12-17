@@ -192,7 +192,7 @@ class Api:
 
         def work():
             try:
-                ok, detail = self._d.target_config.ensure_password(force=True)
+                ok, detail = self._d.target_config.check_key()
             except Exception as e:
                 ok, detail = False, str(e)
             self._emit("registration", {
@@ -217,8 +217,7 @@ class Api:
             return {"started": False, "reason": "Set and save your FileMaker details first."}
         if kind == "upload" and not self._d.target_config.has_storage_access():
             return {"started": False,
-                    "reason": "No registration key set and this build has no Storage access "
-                              "baked in — set a registration key on the Registration page."}
+                    "reason": "No registration key set — enter one on the Registration page."}
         with self._lock:
             if self._busy:
                 return {"started": False, "reason": "Already running."}
@@ -245,9 +244,9 @@ class Api:
                 lines.append(line)
                 self._log(line)
             try:
-                # Resolving the password can mean a network call (the
-                # activation gate), so it happens here, off the UI thread.
-                ok, detail = self._d.target_config.ensure_password()
+                # Checking the registration key is a network call, so it
+                # happens here, off the UI thread.
+                ok, detail = self._d.target_config.check_key()
                 if not ok:
                     self._log(f"ERROR: {detail}")
                     self._status("error", f"✗ {label} failed — {detail}")

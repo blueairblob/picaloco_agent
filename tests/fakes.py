@@ -34,7 +34,7 @@ def make_deps(**overrides) -> Deps:
     target = SimpleNamespace(
         has_credential_source=lambda: False,
         has_storage_access=lambda: False,
-        ensure_password=lambda force=False: (True, ""),
+        check_key=lambda: (True, ""),
     )
     runner = SimpleNamespace(
         run_sync=lambda dry_run, on_line=None, debug=False: 0,

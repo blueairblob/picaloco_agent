@@ -5,10 +5,9 @@ install: the FileMaker side, plus (as of the activation-gate work,
 %LOCALAPPDATA%\\PicalocoAgent\\config.json (falls back to a local
 ./local_data/ folder off-Windows, for dev/testing under WSL).
 
-The Supabase/oci side's non-secret details (host/user/schema) are still
-hardcoded in target_config.py, not here -- only the registration key that
-unlocks the real password lives in this file. See target_config.py's own
-docstring for the full activation-gate design.
+The server's public address is hardcoded in target_config.py, not here -- only the
+volunteer's registration key lives in this file. There is no database password anywhere
+on the PC; see target_config.py's docstring.
 """
 from __future__ import annotations
 import json
@@ -44,7 +43,7 @@ DEFAULTS = {
     "fmp_user": "train",
     "fmp_pwd": "",
     "fmp_database": "RATcatalogue",  # the FileMaker file name -- ODBC DSN's "Database" setting
-    "registration_key": "",  # exchanged for the real DB password -- see target_config.py
+    "registration_key": "",  # swapped for a short-lived API token -- see target_config.py
     "theme": "system",  # UI colour theme; one of THEMES (matches picaloco_web's own themes)
 }
 

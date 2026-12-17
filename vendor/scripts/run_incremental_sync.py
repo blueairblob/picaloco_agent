@@ -94,29 +94,11 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db_sync_manifest as dsm
 import reject_log
+import sync_load
+# Re-exported: these moved to sync_load.py (shared with sync_worker.py).
+from sync_load import fetch_staging_rows, fetch_verified, run_subprocess  # noqa: F401
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def run_subprocess(script_args, label):
-    """Run a sibling script the same way gui/gui_operations.py does -- a
-    plain subprocess, not an import, since both target scripts rely on
-    module-level globals set up through their own __main__ block."""
-    cmd = [sys.executable, os.path.join(REPO_ROOT, "scripts", script_args[0])] + script_args[1:]
-    print(f"--- {label} ---")
-    print(" ".join(cmd))
-    result = subprocess.run(cmd, cwd=REPO_ROOT)
-    if result.returncode != 0:
-        raise SystemExit(f"{label} failed (exit {result.returncode})")
-
-
-def fetch_staging_rows(conn, mig_schema: str, image_nos: list) -> dict:
-    """Read rat_migration.ratcatalogue's just-extracted rows for these
-    image_nos, keyed by image_no, for row_hash() comparison."""
-    with conn.cursor() as c:
-        c.execute(f'SELECT * FROM {mig_schema}.ratcatalogue WHERE image_no = ANY(%s)', (image_nos,))
-        cols = [d[0] for d in c.description]
-        return {row[cols.index('image_no')]: dict(zip(cols, row)) for row in c.fetchall()}
 
 
 def _xlsx_safe(v):
@@ -198,14 +180,6 @@ def write_quarantine_report(staging_rows: dict, rejected: set, by_image: dict, c
     except Exception as e:
         print(f"(quarantine report write failed: {e})", file=sys.stderr)
         return None
-
-
-def fetch_verified(conn, image_nos: list) -> set:
-    """Which of the attempted image_nos actually landed in rat.catalog --
-    DB truth, not an assumption from the loader's return value."""
-    with conn.cursor() as c:
-        c.execute('SELECT image_no FROM rat.catalog WHERE image_no = ANY(%s)', (image_nos,))
-        return {row[0] for row in c.fetchall()}
 
 
 def fetch_catalog_image_nos(conn) -> set:
@@ -388,6 +362,7 @@ def main() -> int:
         staging_rows: dict = {}
         rejected: set = set()
         quarantine_report_path = None
+        loco_summary = None
         mark: dict = {}
         false_positives = 0
         repaired_verified = 0
@@ -411,62 +386,28 @@ def main() -> int:
                 "--target-profile", profile,
             ] + debug_flag, "filemaker_extract.py (reference tables)")
 
-            # 3. Load (unmodified entry point; reads whatever's now in staging).
-            run_subprocess([
-                "db_dml_loader.py", "--mode", "migration_schema",
-                "--export-path", "unused", "--user-id", args.user_id, "--target-profile", profile,
-            ], "db_dml_loader.py")
-
-            # 4. Verify against rat.catalog directly, and 5. row-hash compare against
-            # what's now in staging (exactly this run's freshly-extracted delta rows).
-            mig_schema = cfg["database"]["target"]["schema"][cfg["database"]["target"]["mig_schema"]]
-            verified = fetch_verified(pg.cnxn, delta)
-            # Fetch staging data for the WHOLE delta, not just verified -- rejected
-            # rows need their full freshly-extracted row too, for the quarantine
-            # report below (row_hash() below only ever looks up verified rows,
-            # unaffected by fetching the wider set).
-            staging_rows = fetch_staging_rows(pg.cnxn, mig_schema, delta)
-
-            rejected = set(delta) - verified
-            report.kv("verified (committed to rat.catalog):", len(verified))
+            # 3-6. Load, verify against rat.catalog, row-hash compare, advance the manifest
+            # for exactly the verified set, refresh loco fields (sync_load.py).
+            out = sync_load.load_verify_advance(
+                pg, cfg, profile, delta=delta, repaired=repaired, by_image=by_image,
+                manifest=manifest, user_id=args.user_id, run_id=run_id, report=report,
+                config_path=args.config)
+            verified = set(out["verified"])
+            rejected = set(out["rejected"])
+            staging_rows = out["staging_rows"]
+            false_positives = out["false_positives"]
+            repaired_verified = out["repaired_verified"]
+            loco_summary = out["loco"]
+            mark = dict.fromkeys(out["verified"])
             if rejected:
-                report.kv("rejected/quarantined (not advanced):", len(rejected))
                 # conn=pg.cnxn reuses the connection already open for this run rather than
-                # opening a second one -- safe to let log_reject() commit on it here: every
-                # statement against pg.cnxn up to this point has been a read (scan/verify/
-                # staging fetch), nothing pending that a commit could prematurely finalize.
+                # opening a second one -- safe to let log_reject() commit on it here: the
+                # manifest advance above has already committed, nothing else is pending.
                 quarantine_report_path = write_quarantine_report(staging_rows, rejected, by_image, cfg,
                                                                   target_profile=profile, run_id=run_id,
                                                                   conn=pg.cnxn)
                 if quarantine_report_path:
                     report.line(f"Quarantine report (for FileMaker-side correction): {quarantine_report_path}")
-
-            # 6. Advance the manifest for exactly the verified set.
-            repaired_set = set(repaired)
-            for img in verified:
-                new_hash = dsm.row_hash(staging_rows.get(img, {}))
-                old_hash = manifest.get(img, {}).get("row_hash")
-                if img in repaired_set:
-                    # Content is expected to match (FileMaker never changed) --
-                    # the row was just missing from the target, not stale. Kept
-                    # out of false_positives so the two don't get conflated in
-                    # the summary: one means "harmless re-verify," the other
-                    # means "we just restored a deleted row."
-                    repaired_verified += 1
-                elif old_hash is not None and old_hash == new_hash:
-                    false_positives += 1
-                mark[img] = {
-                    "rowid": by_image[img]["rowid"],
-                    "rowmodid": by_image[img]["rowmodid"],
-                    "row_hash": new_hash,
-                }
-            pg.mark_loaded(mark)
-
-            report.kv("repaired (restored to rat.catalog):", repaired_verified)
-            report.kv("false positives (ROWMODID moved, content didn't):", false_positives)
-            report.kv("real changes:", len(verified) - false_positives - repaired_verified)
-            report.line("")
-            report.line(f"Manifest advanced for {len(mark)} row(s).")
         else:
             report.line("No catalog delta this run -- only checking image completeness.")
 
@@ -521,6 +462,8 @@ def main() -> int:
             "images_uploaded": images_uploaded,
             "quarantine_report": quarantine_report_path,
         }
+        if loco_summary is not None:
+            summary["data_fix"] = loco_summary
         write_sync_status(pg.cnxn, summary)
         print(json.dumps(summary))
     finally:

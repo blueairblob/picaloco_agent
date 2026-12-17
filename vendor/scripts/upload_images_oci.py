@@ -277,6 +277,44 @@ def compute_missing_image_nos(base_url: str, bucket: str, headers: dict, cfg: di
     return sorted(catalog_image_nos - existing_stems)
 
 
+def _api_client():
+    """The agent API client (API mode only); imported lazily so direct mode needs nothing new."""
+    from agent_api_client import client_from_env
+    return client_from_env()
+
+
+def compute_missing_image_nos_api(client, list_existing, catalog_image_nos: set | None = None) -> list[str]:
+    """API-mode compute_missing_image_nos(): rat.catalog's image_nos come through the agent API
+    (agent_get_catalog_image_nos, paged) instead of a direct query. list_existing() returns the
+    Storage object names, as list_dest_objects() does. A caller that has already read the
+    catalog passes it as catalog_image_nos to skip a second read."""
+    if catalog_image_nos is None:
+        catalog_image_nos = {r["image_no"] for r in client.paged("agent_get_catalog_image_nos")}
+    existing_stems = {e[len("images/"):-len(".webp")] for e in list_existing()}
+    return sorted(set(catalog_image_nos) - existing_stems)
+
+
+def _lookup_catalog_ids(image_nos: list, cfg: dict, target_profile: str | None) -> dict:
+    """{image_no: rat.catalog id} for these image_nos: via the agent API in API mode,
+    otherwise a direct query."""
+    if reject_log.api_mode():
+        client = _api_client()
+        ids = {}
+        for i in range(0, len(image_nos), 1000):
+            for row in client.rpc("agent_catalog_ids", {"image_nos": list(image_nos[i:i + 1000])}) or []:
+                ids[row["image_no"]] = row["id"]
+        return ids
+    schema = cfg["database"]["target"]["schema"][cfg["database"]["target"]["tgt_schema"]]
+    conn = _connect_target(cfg, target_profile)
+    try:
+        with conn.cursor() as c:
+            c.execute(f"SELECT image_no, id FROM {schema}.catalog WHERE image_no = ANY(%s)",
+                      (image_nos,))
+            return {row[0]: row[1] for row in c.fetchall()}
+    finally:
+        conn.close()
+
+
 def ensure_bucket(base_url: str, bucket: str, headers: dict, cfg_storage: dict) -> None:
     r = _session.get(f"{base_url}/storage/v1/bucket/{bucket}", headers=headers, timeout=15)
     if r.status_code == 200:
@@ -349,15 +387,7 @@ def write_invalid_key_report(invalid_key_names: list, cfg: dict, target_profile:
 
     ids: dict = {}
     try:
-        schema = cfg["database"]["target"]["schema"][cfg["database"]["target"]["tgt_schema"]]
-        conn = _connect_target(cfg, target_profile)
-        try:
-            with conn.cursor() as c:
-                c.execute(f"SELECT image_no, id FROM {schema}.catalog WHERE image_no = ANY(%s)",
-                          (invalid_key_names,))
-                ids = {row[0]: row[1] for row in c.fetchall()}
-        finally:
-            conn.close()
+        ids = _lookup_catalog_ids(invalid_key_names, cfg, target_profile)
     except Exception as e:
         print(f"(rejects report: couldn't look up rat.catalog ids: {e})", file=sys.stderr)
 
@@ -509,9 +539,15 @@ def main() -> int:
         return 0
 
     if args.list_missing:
-        missing = compute_missing_image_nos(base_url, bucket, headers, config,
-                                             args.target_profile, debug=args.debug,
-                                             registration_key=registration_key, relay_base=relay_base)
+        if reject_log.api_mode():
+            missing = compute_missing_image_nos_api(
+                _api_client(),
+                lambda: list_dest_objects(base_url, bucket, headers, debug=args.debug,
+                                          registration_key=registration_key, relay_base=relay_base))
+        else:
+            missing = compute_missing_image_nos(base_url, bucket, headers, config,
+                                                 args.target_profile, debug=args.debug,
+                                                 registration_key=registration_key, relay_base=relay_base)
         Path(args.list_missing).write_text("\n".join(missing), encoding="utf-8")
         print(f"{len(missing)} image_no(s) missing from oci Storage -- written to {args.list_missing}")
         return 0
