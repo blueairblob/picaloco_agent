@@ -1,8 +1,8 @@
 # Sync over Supabase REST (no Tailscale, no DB password on PCs) — design
 
 Date: 2026-12-17. Status: draft for approval.
-Repos touched: `picaloco_agent` (this repo), `picaloco_web` (token endpoint), `filemaker_sync`
-(SQL + worker, the source of the vendored scripts).
+Repos touched: `picaloco_agent` (this repo), `filemaker_sync` (SQL, worker, token Edge Function,
+the source of the vendored scripts), `picaloco_web` (removal of `api/agent-auth` at cutover only).
 
 ## Why
 
@@ -23,8 +23,9 @@ that can be revoked.
   registration key. No Tailscale, no VPN, no open ports.
 - No database password on any PC, ever. Revoking a key cuts the PC off within at most 1 hour,
   and immediately for new sessions.
-- Supabase's built-in REST API (`https://huey.taila2eeb2.ts.net/rest/v1`, already public through
-  Tailscale Funnel → Kong) is the only public interface for sync. No new public service.
+- Supabase is the only public interface for sync: its REST API (`/rest/v1`) and one Edge Function
+  (`/functions/v1/agent-token`), both already public through Tailscale Funnel → the `api-gw`
+  gateway (Envoy). No new public service.
 - Reuse the proven loading code (`db_dml_loader.py --mode migration_schema`, verification,
   manifest advance) unchanged, running on the server.
 - The new API shows up in the `picaloco_rest` Swagger docs automatically.
@@ -64,12 +65,12 @@ that can be revoked.
 ### Overview
 
 ```
-Volunteer PC (agent)                         Vercel (picaloco_web)        huey (Supabase, docker)
---------------------                         ---------------------        -----------------------
-registration key ──POST /api/agent-token──▶  check rat.agent_licenses
-                 ◀── {token (1h), anon_key} ─ sign JWT role=picaloco_agent
-read FileMaker (ODBC)
-  ── /rest/v1/rpc/agent_* (Bearer token) ──────────────────────────────▶  Kong → PostgREST
+Volunteer PC (agent)                                                  huey (Supabase, docker)
+--------------------                                                  -----------------------
+registration key ──POST /functions/v1/agent-token (anon key) ───────▶  Edge Function: check
+                 ◀── {token (1h)} ───────────────────────────────────  rat.agent_licenses, sign JWT
+read FileMaker (ODBC)                                                   role=picaloco_agent
+  ── /rest/v1/rpc/agent_* (Bearer token) ──────────────────────────────▶  api-gw (Envoy) → PostgREST
                                                                           agent_api.* functions
                                                                           (landing table + job queue)
                                                                                 │ NOTIFY
@@ -79,19 +80,37 @@ read FileMaker (ODBC)
 images ──POST /api/agent-storage-upload (unchanged) ──▶ Storage relay
 ```
 
-### 1. Key → short-lived token (`picaloco_web`)
+### 1. Key → short-lived token (Supabase Edge Function on `huey`)
 
-- New `POST /api/agent-token` with `{key}`. It reuses `lib/agentAuth.ts`'s `isValidAgentKey`
-  (hashed keys in `rat.agent_licenses`).
-- On success it returns `{token, expires_at, anon_key, rest_url}`.
-  - `token` is an HS256 JWT signed with the `oci` Supabase JWT secret. Claims:
-    `role: "picaloco_agent"`, `sub: <agent_licenses.id>`, `iss: "picaloco-web"`, `exp: now + 3600`.
-  - `anon_key` is returned because Kong requires an `apikey` header on `/rest/v1`. It is public
-    anyway.
-- New Vercel env `SUPABASE_JWT_SECRET` (server-only). Trust is unchanged: Vercel already holds
-  the `service_role` key.
-- Invalid or revoked key → 403, the same as `agent-auth` today.
-- `api/agent-auth` (password handout) is removed at cutover (see Rollout).
+Changed 2026-12-17 from a Vercel endpoint to an Edge Function, at the user's choice, so the JWT
+signing secret never leaves `huey`. The `supabase-edge-functions` container was fixed the same day.
+It had crash-looped since setup because `volumes/functions/` was empty. It now runs
+`supabase/edge-runtime:v1.74.0` with the standard `main` router and a `hello` test function.
+Public `GET /functions/v1/hello` returns 200 when called with the anon key.
+
+- New function `volumes/functions/agent-token/index.ts`.
+  - Source lives in `filemaker_sync/supabase/functions/agent-token/` and is copied to `huey`.
+    New folders are picked up per request; edits need `docker compose restart functions`.
+  - Request: `POST /functions/v1/agent-token` with `{key}`.
+  - The agent sends the public anon key as `apikey` and `Authorization: Bearer`, because the
+    gateway requires it. The agent ships the anon key, which is public by design (it is already
+    in the website's browser bundle).
+- It checks the key against `rat.agent_licenses`, using the same hashing as
+  `picaloco_web/lib/agentAuth.ts` `hashAgentKey`. It reads through `SUPABASE_DB_URL` or the
+  service-role client, both available in the container.
+- On success it returns `{token, expires_at}`.
+  - `token` is an HS256 JWT signed with the container's `JWT_SECRET`. Claims:
+    `role: "picaloco_agent"`, `sub: <agent_licenses.id>`, `iss: "picaloco-agent-token"`,
+    `exp: now + 3600`.
+  - The plan's first task proves PostgREST accepts a token minted this way (call one `agent_api`
+    function with it) before anything is built on top.
+- Invalid or revoked key → 403. Missing key → 400. Anything except POST → 405.
+- **Security note:** the functions container runs with `VERIFY_JWT=false`, so the gateway lets
+  anyone holding the public anon key call any function. Every function must therefore check
+  authorisation itself. `agent-token` does this via the registration key. The `hello` test
+  function is removed once `agent-token` works.
+- Vercel needs no new secret. `api/agent-auth` (password handout) and the `AGENT_DB_PASSWORD`
+  env are removed at cutover (see Rollout).
 
 ### 2. Database side (`filemaker_sync`, new SQL file `supabase/schema/agent_api.sql`)
 
@@ -190,7 +209,7 @@ images ──POST /api/agent-storage-upload (unchanged) ──▶ Storage relay
 
 1. Server first, side by side with today's path:
    - Apply `agent_api.sql`, expose the schema, deploy the worker.
-   - Add `/api/agent-token`.
+   - Deploy the `agent-token` Edge Function.
    - The old direct-DB path keeps working for this PC (Tailscale).
 2. Agent 0.4.0-rc with API mode. Test on this PC with Tailscale **disconnected**: Check Sync,
    Sync with a small real delta, a failed load (a bad row ends up in rejected), a revoked key,
@@ -210,7 +229,8 @@ until 0.4.0, because the website should not offer a version that needs Tailscale
 - `filemaker_sync`: pytest for the worker against a disposable Postgres (docker), covering claim,
   materialise, load, verify, and the failed and abandoned paths. SQL tests for the `agent_api`
   functions: wrong license, wrong state, unknown table, a second concurrent job.
-- `picaloco_web`: vitest for `/api/agent-token` (valid, revoked, missing key, claims and expiry).
+- `filemaker_sync`: Deno tests for `agent-token` (valid, revoked, missing key, wrong method,
+  claims and expiry), with the license lookup faked.
 - `picaloco_agent`: pytest for `agent_api.py` (token refresh, retries, 401 → refresh once) with a
   fake HTTP server, and API mode of the vendored scripts against recorded responses.
 - End to end: rollout step 2.
@@ -228,8 +248,8 @@ until 0.4.0, because the website should not offer a version that needs Tailscale
   `EXECUTE` and nothing else.
 - **Landing table.** A `staged_rows` table holding jsonb, rather than exposing the staging
   tables.
-- **Token.** Issued by Vercel, not Supabase Auth, lasts 1 hour, and the response includes the
-  anon key.
+- **Token.** Issued by our own Edge Function, not Supabase Auth's user logins, and lasts 1 hour.
+  The agent ships the public anon key.
 - **Worker.** Runs as a container in the existing compose stack (not systemd) and wakes on
   `LISTEN/NOTIFY` with a 30 s poll as a fallback.
 - **Job timeout.** A job counts as stale after 15 minutes without a heartbeat, which enforces
