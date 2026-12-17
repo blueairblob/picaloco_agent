@@ -21,8 +21,8 @@ that can be revoked.
 
 - A volunteer's PC needs only the agent, FileMaker plus its ODBC driver, internet access, and a
   registration key. No Tailscale, no VPN, no open ports.
-- No database password on any PC, ever. Revoking a key cuts the PC off within at most 1 hour,
-  and immediately for new sessions.
+- No database password on any PC, ever. Revoking a key cuts the PC off immediately: every
+  `agent_api` function re-checks the key's license row on each call (added while planning).
 - Supabase is the only public interface for sync: its REST API (`/rest/v1`) and one Edge Function
   (`/functions/v1/agent-token`), both already public through Tailscale Funnel → the `api-gw`
   gateway (Envoy). No new public service.
@@ -137,7 +137,8 @@ Public `GET /functions/v1/hello` returns 200 when called with the anon key.
     - Refuses with a clear error if another job is `staging|queued|running` and its
       `heartbeat_at` is newer than 15 minutes. This enforces one master at a time.
     - A stale job is marked `failed` ("abandoned") and the new one starts.
-  - `agent_stage_rows(job_id, table_name, rows jsonb)`: appends one batch. Only allowed while the
+  - `agent_stage_rows(job_id, table_name, first_seq, rows jsonb)`: appends one batch. Resending
+    the same batch is harmless. Only allowed while the
     job is `staging`, only by the license that created it, and only for the 5 known staging
     tables.
   - `agent_request_load(job_id)`: sets `staging → queued` and runs `NOTIFY agent_sync_jobs`.
