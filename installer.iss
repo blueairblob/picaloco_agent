@@ -42,9 +42,12 @@
 ; committed) is bundled and run silently ONLY when WebView2Installed() says
 ; it's absent. The bootstrapper itself downloads the runtime, so this needs
 ; internet on first install on such a machine.
+;
+; 0.4.0: sync goes through the agent API over HTTPS with the registration
+; key. No Tailscale and no database password are needed on the PC.
 
 #define MyAppName "Picaloco Agent"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "RAT / picaloco"
 #define MyAppExeName "PicalocoAgent.exe"
 #define MySourceDir "dist\PicalocoAgent"

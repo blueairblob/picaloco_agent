@@ -9,7 +9,7 @@ def test_get_state_initial():
     s = api.get_state()
     assert s["theme"] == "system"
     assert s["busy"] is False
-    assert s["version"] == "0.3.0"
+    assert s["version"] == "0.4.0"
     assert s["config"]["fmp_dsn"] == "rat"
     assert set(s["connections"]) == {"filemaker", "odbc", "supabase"}
     assert all(c["ok"] is None for c in s["connections"].values())
